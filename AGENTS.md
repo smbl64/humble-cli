@@ -9,7 +9,8 @@ This document is for automated agents and contributors who will work on the humb
 ## Project Overview
 
 **Language:** Go 1.26+
-**Purpose:** Command-line tool to interact with Humble Bundle purchases: list bundles, show details, search products, download items, and manage a session key for authentication.
+**Module:** `github.com/smbl64/humble-cli/v2` (the `/v2` path is required for 2.x releases to be installable)
+**Purpose:** Command-line tool to interact with Humble Bundle purchases: list bundles, show details, search products, list Humble Choices, download items (single bundle or bulk from a file), and manage a session cookie for authentication.
 
 ## Repository Structure
 
@@ -23,7 +24,8 @@ This document is for automated agents and contributors who will work on the humb
 │   ├── config/              # Configuration management
 │   ├── download/            # File download with retry
 │   ├── keymatch/            # Fuzzy key matching
-│   ├── models/              # Data structures (Bundle, Product, etc.)
+│   ├── models/              # Data structures (Bundle, Product, Choice, etc.)
+│   ├── testutil/            # Test helpers: httptest servers, fixtures, temp config
 │   └── util/                # Utility functions
 ├── docs/                    # Browser session key extraction guides
 ├── .github/workflows/       # CI/CD workflows
@@ -84,9 +86,10 @@ make clean
 
 ## How Authentication Works
 
-- Session key is stored in: `~/.humble-cli-key` (plain text file)
-- Set via: `humble-cli auth "<SESSION-KEY>"`
-- The session key is the `_simpleauth_sess` cookie from humblebundle.com
+- Session cookie is stored in: `~/.humble-cli-key` (plain text file)
+- Humble moved login to `auth.humblebundle.com` (Ory Kratos). The current cookie is named `ory_session_<suffix>` (suffix is account-specific, HttpOnly)
+- Set via: `humble-cli auth 'ory_session_<suffix>=<VALUE>'` — pass it as `name=value`
+- A stored value containing `=` is sent verbatim as the Cookie header; a bare value falls back to the legacy `_simpleauth_sess` cookie (see `addAuthCookie` in `internal/api/humble.go`)
 - See `docs/session-key-*.md` for browser-specific extraction guides
 
 ## Code Patterns and Conventions
@@ -109,7 +112,7 @@ make clean
 ### Concurrency
 
 - Uses goroutines and channels (no external async framework)
-- Bundle fetching: concurrent batches of 10 keys
+- Bundle enrichment (`enrichBundles` in `internal/commands/commands.go`): pool of 8 worker goroutines pulling bundle indexes from a channel, one page request per bundle
 - Download retry: 3 attempts with 5-second delay
 
 ### Time Handling
@@ -128,16 +131,17 @@ make clean
 
 - Test files alongside source: `*_test.go`
 - Table-driven tests for utilities
-- No mocks/fakes - tests use realistic data structures
+- `internal/testutil/` provides shared helpers: `httptest` servers, JSON response writers, bundle fixtures, temp config files, and `HOME`/`USERPROFILE` overrides
 
 ## Dependencies
 
 All dependencies use permissive licenses (MIT/BSD/Apache 2.0):
 
-- `github.com/spf13/cobra` v1.8.0 - CLI framework
-- `github.com/PuerkitoBio/goquery` v1.9.0 - HTML parsing
-- `github.com/schollz/progressbar/v3` v3.14.0 - Progress bars
-- `github.com/olekukonko/tablewriter` v0.0.5 - Table formatting
+- `github.com/spf13/cobra` v1.10.2 - CLI framework
+- `github.com/schollz/progressbar/v3` v3.19.1 - Progress bars
+- `github.com/olekukonko/tablewriter` v1.1.4 - Table formatting (v1.x API: `tablewriter.NewTable` with `tw` options, wrapped in `internal/util/table.go`)
+
+Note: goquery is no longer a dependency. The Humble v1 API was removed upstream, and the client now parses Next.js library pages instead (see Gotchas).
 
 ## CI/CD Workflows
 
@@ -145,27 +149,39 @@ All dependencies use permissive licenses (MIT/BSD/Apache 2.0):
 
 - Runs on: ubuntu-latest, windows-latest, macos-latest
 - Go versions: 1.26, 1.27
-- Commands: `go test ./...` and `go test -race ./...`
-- Triggers: pushes/PRs to master, changes in cmd/, internal/, or Go files
+- Commands: `go test ./...` and `go test -race ./...`, plus a build check
+- Triggers: pushes/PRs to master, changes in `.github/workflows/`, `cmd/`, `internal/`, `go.mod`, `go.sum`, `Makefile`, `README.md`, or `docs/`
 
 ### release.yml
 
 - Triggers: tags matching `v[0-9]+.*`
+- Creates a GitHub release with auto-generated release notes
 - Builds binaries for: Linux (amd64, arm64), macOS (amd64, arm64), Windows (amd64)
-- Creates GitHub release automatically
+- Injects the tag into `main.version` via `-X main.version=${GITHUB_REF_NAME}`
 - Uploads `.tar.gz` (Unix) and `.zip` (Windows) archives
 
-### automerge.yml
+### vulncheck.yml
 
-- Auto-merges minor dependabot updates
-- Requires `DEPENDABOT_AUTO_MERGE` secret
+- Runs `govulncheck ./...` on pushes to master and on a schedule (every 14 days)
+
+### latest-deps.yml
+
+- Weekly (Sunday), runs `go get -u -t ./...` then `go test ./...` on ubuntu-latest to catch breakage from latest dependency versions
+
+Note: Dependabot and the old automerge workflow were removed (replaced by vulncheck.yml and latest-deps.yml).
 
 ## Important Gotchas
+
+### Humble v1 API Removed
+
+- Humble retired its v1 data API; the client reads the Next.js library pages instead (`internal/api/humble.go`)
+- Requests fetch RSC payloads (`RSC: 1`, `Accept: text/x-component`) or HTML and parse embedded JSON
+- The library page lacks product names, sizes, and key states for some bundles, so `enrichBundles` fetches one summary page per bundle (see Concurrency)
 
 ### Session Key Required
 
 - Most commands require `~/.humble-cli-key` to exist
-- Use `humble-cli auth "<KEY>"` to set it up
+- Use `humble-cli auth 'ory_session_<suffix>=<VALUE>'` to set it up (see How Authentication Works)
 - If missing or invalid, commands will fail with clear error messages
 
 ### Time Parsing
@@ -183,14 +199,16 @@ All dependencies use permissive licenses (MIT/BSD/Apache 2.0):
 ### Download Behavior
 
 - Downloads create directories: `bundle-name/product-name/`
-- Filenames are sanitized: invalid chars replaced with `_`
+- Filenames are sanitized: invalid chars (`/\?%*:"|<>=;` and newline) replaced with a space
 - Progress bars show current/total bytes
 - Resume supported via HTTP Range headers
 
 ### CSV Output
 
 - `list --field key --field name` produces CSV-like output
-- Valid fields: `key`, `name`, `size`, `claimed`
+- Valid fields: `key`, `name`, `size`, `claimed`, `path`
+- `--claimed` filters bundles: `all` (default), `yes`, `no`
+- Output can feed `bulk-download <INPUT-FILE>`, which downloads from every bundle listed
 - Useful for scripting and automation
 
 ## When Making Changes
@@ -222,7 +240,7 @@ All dependencies use permissive licenses (MIT/BSD/Apache 2.0):
 
 ## What's NOT in This Repository
 
-- No Makefile linter config (could be added)
+- No golangci-lint config file (`.golangci.yml`); `make lint` runs with default settings
 - No Docker configuration
 - No Homebrew formula (maintained separately if it exists)
 - No shell completions in repo (generated at runtime via Cobra)
