@@ -150,7 +150,8 @@ Note: goquery is no longer a dependency. The Humble v1 API was removed upstream,
 - Runs on: ubuntu-latest, windows-latest, macos-latest
 - Go versions: 1.26, 1.27
 - Commands: `go test ./...` and `go test -race ./...`, plus a build check
-- Triggers: pushes/PRs to master, changes in `.github/workflows/`, `cmd/`, `internal/`, `go.mod`, `go.sum`, `Makefile`, `README.md`, or `docs/`
+- Triggers: pushes/PRs to master, changes in `.github/workflows/`, `AGENTS.md`, `cmd/`, `internal/`, `go.mod`, `go.sum`, `Makefile`, `README.md`, or `docs/`
+- A `master` ruleset requires the three `test (<os>, 1.27)` jobs to pass before a PR can merge; keep files listed in the `paths:` filter in sync with required checks, or docs-only PRs get no CI and stall
 
 ### release.yml
 

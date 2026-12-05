@@ -5,6 +5,7 @@ on:
     branches: [master]
     paths:
       - ".github/workflows/*"
+      - "AGENTS.md"
       - "cmd/**"
       - "internal/**"
       - "go.mod"
@@ -16,6 +17,7 @@ on:
     branches: [master]
     paths:
       - ".github/workflows/*"
+      - "AGENTS.md"
       - "cmd/**"
       - "internal/**"
       - "go.mod"
