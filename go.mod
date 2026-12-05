@@ -2,7 +2,7 @@ module github.com/smbl64/humble-cli/v2
 
 go 1.26.0
 
-toolchain go1.27.1
+toolchain go1.27.4
 
 require (
 	github.com/olekukonko/tablewriter v1.1.4
