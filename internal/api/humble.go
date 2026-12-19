@@ -456,7 +456,16 @@ func libraryItems(payload string) ([]map[string]any, error) {
 		}
 		return items, nil
 	}
-	return nil, NewDeserializeError(fmt.Errorf("bundleItems not found in library payload"))
+	// Measured live 2026-12-19: with a dead session key Humble answers the
+	// library page with HTTP 200 and a guest payload without bundleItems.
+	// Reading this as a dead session lets bulk-download abort instead of
+	// retrying the whole library; it also covers a site change that renames
+	// bundleItems, where checking the session key is still the first thing a
+	// user would try.
+	return nil, &ApiError{
+		Type:    AuthError,
+		Message: "the library page lists no bundles; is the session key still valid?",
+	}
 }
 
 // extractNextPayload concatenates the inline RSC flight chunks of an HTML page.

@@ -255,6 +255,32 @@ func TestSummaryFromItemSkipsEmptyDownloadsAndAddsKeyTitles(t *testing.T) {
 	}
 }
 
+// TestListBundleKeysMissingBundleItemsIsAuthError pins the live Humble
+// dead-session shape measured 2026-12-19: a dead cookie gets HTTP 200 with a
+// guest page that has no bundleItems. That must read as a dead session so
+// bulk-download aborts, not as a parse failure.
+func TestListBundleKeysMissingBundleItemsIsAuthError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<html><body>Sign in</body></html>"))
+	}))
+	defer srv.Close()
+
+	client := NewAtBaseURL("k", srv.URL)
+	_, err := client.ListBundleKeys()
+
+	var apiErr *ApiError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected *ApiError, got %v", err)
+	}
+	if apiErr.Type != AuthError {
+		t.Errorf("Type = %v, want %v", apiErr.Type, AuthError)
+	}
+	if !strings.Contains(err.Error(), "session key") {
+		t.Errorf("Error() = %q, want it to contain %q", err.Error(), "session key")
+	}
+}
+
 func TestListBundleKeysAuthErrorOn401(t *testing.T) {
 	cases := []struct {
 		status  int
