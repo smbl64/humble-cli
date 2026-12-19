@@ -2,6 +2,9 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -156,7 +159,10 @@ func TestBundleFromItemUsesSignedTorrentURL(t *testing.T) {
 		},
 	}
 
-	bundle := bundleFromItem("devops-bundle", item, nil)
+	bundle, err := bundleFromItem("devops-bundle", item, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	if len(bundle.Products) != 1 || len(bundle.Products[0].Downloads) != 1 {
 		t.Fatalf("products = %#v", bundle.Products)
 	}
@@ -195,7 +201,10 @@ func TestBundleFromItemFallsBackToUnsignedTorrentURL(t *testing.T) {
 		},
 	}
 
-	bundle := bundleFromItem("devops-bundle", item, nil)
+	bundle, err := bundleFromItem("devops-bundle", item, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 	info := bundle.Products[0].Downloads[0].Items[0]
 	if info.URL.Bittorrent != "https://cdn.humble.com/humblebundle/goinaction.pdf.torrent" {
 		t.Errorf("torrent url = %q", info.URL.Bittorrent)
@@ -243,5 +252,103 @@ func TestSummaryFromItemSkipsEmptyDownloadsAndAddsKeyTitles(t *testing.T) {
 	}
 	if size != 100 {
 		t.Errorf("size = %d, want 100", size)
+	}
+}
+
+func TestListBundleKeysAuthErrorOn401(t *testing.T) {
+	cases := []struct {
+		status  int
+		wantTyp ErrorType
+	}{
+		{http.StatusUnauthorized, AuthError},
+		{http.StatusForbidden, AuthError},
+		{http.StatusInternalServerError, NetworkError},
+	}
+	for _, tc := range cases {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+		}))
+
+		client := NewAtBaseURL("k", srv.URL)
+		_, err := client.ListBundleKeys()
+		srv.Close()
+
+		var apiErr *ApiError
+		if !errors.As(err, &apiErr) {
+			t.Fatalf("status %d: expected *ApiError, got %v", tc.status, err)
+		}
+		if apiErr.Type != tc.wantTyp {
+			t.Errorf("status %d: Type = %v, want %v", tc.status, apiErr.Type, tc.wantTyp)
+		}
+	}
+}
+
+// unresolvableSignedURLsItem is a bundle page item with downloads but no
+// inline signedUrls: exactly what a page served with a dead session yields.
+func unresolvableSignedURLsItem() map[string]any {
+	return map[string]any{
+		"entitlements": map[string]any{
+			"downloads": []any{
+				map[string]any{
+					"type": "download_drm_free",
+					"id":   "devops",
+					"downloads": []any{
+						map[string]any{
+							"key": "ebook",
+							"downloadStruct": []any{
+								map[string]any{
+									"name": "PDF",
+									"url": map[string]any{
+										"web":        "goinaction.pdf",
+										"bittorrent": "goinaction.pdf.torrent",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestBundleFromItemUnresolvableSignedURLsIsAuthError(t *testing.T) {
+	resolver := func(string, string) map[string]any { return nil }
+
+	bundle, err := bundleFromItem("devops-bundle", unresolvableSignedURLsItem(), resolver)
+	if bundle != nil {
+		t.Errorf("bundle = %#v, want nil", bundle)
+	}
+	var apiErr *ApiError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected *ApiError, got %v", err)
+	}
+	if apiErr.Type != AuthError {
+		t.Errorf("Type = %v, want %v", apiErr.Type, AuthError)
+	}
+	if !strings.Contains(err.Error(), "session key") {
+		t.Errorf("Error() = %q, want it to contain %q", err.Error(), "session key")
+	}
+}
+
+func TestBundleFromItemResolverSuccess(t *testing.T) {
+	resolver := func(string, string) map[string]any {
+		return map[string]any{
+			"ebook": map[string]any{
+				"goinaction.pdf": "https://cdn.example/signed",
+			},
+		}
+	}
+
+	bundle, err := bundleFromItem("devops-bundle", unresolvableSignedURLsItem(), resolver)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(bundle.Products) != 1 || len(bundle.Products[0].Downloads) != 1 {
+		t.Fatalf("products = %#v", bundle.Products)
+	}
+	info := bundle.Products[0].Downloads[0].Items[0]
+	if info.URL.Web != "https://cdn.example/signed" {
+		t.Errorf("web url = %q, want the signed URL", info.URL.Web)
 	}
 }

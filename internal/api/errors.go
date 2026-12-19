@@ -9,6 +9,7 @@ const (
 	NetworkError ErrorType = iota
 	DeserializeError
 	BundleNotFound
+	AuthError
 )
 
 // ApiError represents an error from the Humble Bundle API
@@ -52,5 +53,15 @@ func NewBundleNotFoundError() *ApiError {
 	return &ApiError{
 		Type:    BundleNotFound,
 		Message: "cannot find any data",
+	}
+}
+
+// NewAuthError creates a new authentication/authorization error, the signal
+// that the stored session key is no longer accepted.
+func NewAuthError(err error) *ApiError {
+	return &ApiError{
+		Type:    AuthError,
+		Message: "authorization failed",
+		Err:     err,
 	}
 }
