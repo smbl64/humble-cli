@@ -1,6 +1,7 @@
 package download
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -62,8 +63,9 @@ func isRetryable(err error) bool {
 		return true
 	}
 
-	// Don't retry HTTP errors
-	if _, ok := err.(*httpError); ok {
+	// Don't retry HTTP errors, also through %w wrapping
+	var httpErr *httpError
+	if errors.As(err, &httpErr) {
 		return false
 	}
 
