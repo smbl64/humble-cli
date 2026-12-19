@@ -2,6 +2,7 @@ package commands
 
 import (
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,6 +19,17 @@ import (
 
 var validFields = []string{"key", "name", "size", "claimed", "path"}
 
+// downloadBundleFn is the seam tests use to observe bulk-download control
+// flow without a live Humble session.
+var downloadBundleFn = DownloadBundle
+
+// isAuthError reports whether err carries an api.AuthError, the signal that
+// the session key is dead.
+func isAuthError(err error) bool {
+	var apiErr *api.ApiError
+	return errors.As(err, &apiErr) && apiErr.Type == api.AuthError
+}
+
 // HandleHTTPErrors maps API errors to user-friendly messages
 func HandleHTTPErrors(err error) error {
 	if err == nil {
@@ -27,6 +39,17 @@ func HandleHTTPErrors(err error) error {
 	apiErr, ok := err.(*api.ApiError)
 	if !ok {
 		return fmt.Errorf("failed: %w", err)
+	}
+
+	if apiErr.Type == api.AuthError {
+		if apiErr.Err != nil {
+			// A 401/403 page response: the message would be a bare status.
+			// Wrap apiErr (not apiErr.Err) so the AuthError stays in the
+			// chain and DownloadBundles can abort on it.
+			return fmt.Errorf("unauthorized: is the session key correct? %w", apiErr)
+		}
+		// Signed URL resolution failed; Message already names the session key.
+		return apiErr
 	}
 
 	if apiErr.Type == api.NetworkError && apiErr.Err != nil {
@@ -530,22 +553,38 @@ func DownloadBundles(bundleListFile string, formats []string, maxSize uint64, to
 			bundleName = parts[1]
 		}
 
-		err := DownloadBundle(bundleKey, formats, maxSize, "", torrentsOnly, curDir)
+		err := downloadBundleFn(bundleKey, formats, maxSize, "", torrentsOnly, curDir)
 		if err != nil {
 			errors = append(errors, struct {
 				name string
 				err  error
 			}{bundleName, err})
+			if isAuthError(err) {
+				// The session is dead; every remaining bundle would fail the
+				// same way, so abort instead of grinding through the list.
+				printBulkErrors(errors)
+				return fmt.Errorf("bulk download aborted: %w", err)
+			}
 		}
 	}
 
-	// Print errors
+	printBulkErrors(errors)
+	if len(errors) > 0 {
+		return fmt.Errorf("bulk download: %d bundle(s) failed", len(errors))
+	}
+
+	return nil
+}
+
+// printBulkErrors prints the per-bundle failures collected by DownloadBundles.
+func printBulkErrors(errors []struct {
+	name string
+	err  error
+}) {
 	for _, e := range errors {
 		fmt.Printf("Error handling: %s\n", e.name)
 		fmt.Printf("Error: %v\n", e.err)
 	}
-
-	return nil
 }
 
 // validateFields checks if all fields are valid

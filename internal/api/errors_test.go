@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +20,27 @@ func TestNetworkError(t *testing.T) {
 
 	if err.Err != baseErr {
 		t.Errorf("NewNetworkError() Err = %v, want %v", err.Err, baseErr)
+	}
+}
+
+func TestAuthError(t *testing.T) {
+	baseErr := errors.New("HTTP 401: 401 Unauthorized")
+	err := NewAuthError(baseErr)
+
+	if err.Type != AuthError {
+		t.Errorf("NewAuthError() Type = %v, want %v", err.Type, AuthError)
+	}
+
+	if err.Message != "authorization failed" {
+		t.Errorf("NewAuthError() Message = %q, want %q", err.Message, "authorization failed")
+	}
+
+	if err.Err != baseErr {
+		t.Errorf("NewAuthError() Err = %v, want %v", err.Err, baseErr)
+	}
+
+	if !strings.Contains(err.Error(), "HTTP 401") {
+		t.Errorf("NewAuthError().Error() = %q, want it to contain %q", err.Error(), "HTTP 401")
 	}
 }
 

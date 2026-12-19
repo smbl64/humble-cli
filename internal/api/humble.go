@@ -18,7 +18,7 @@ import (
 const (
 	defaultTimeout = 30 * time.Second
 	baseURL        = "https://www.humblebundle.com"
-	libraryURL     = baseURL + "/home/library"
+	libraryPath    = "/home/library"
 	userAgent      = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 	nextPushMarker = "self.__next_f.push([1,"
 )
@@ -38,14 +38,22 @@ var (
 // client reads those pages instead of the API.
 type HumbleApi struct {
 	authKey          string
+	base             string
 	client           *http.Client
 	signedURLsAction string
 }
 
 // New creates a new HumbleApi instance
 func New(authKey string) *HumbleApi {
+	return NewAtBaseURL(authKey, baseURL)
+}
+
+// NewAtBaseURL creates a client whose library pages are read from base
+// instead of humblebundle.com. Tests use it against httptest servers.
+func NewAtBaseURL(authKey, base string) *HumbleApi {
 	return &HumbleApi{
 		authKey: authKey,
+		base:    base,
 		client: &http.Client{
 			Timeout: defaultTimeout,
 		},
@@ -87,6 +95,9 @@ func (api *HumbleApi) get(url string, rsc bool) (string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return "", NewAuthError(fmt.Errorf("HTTP %d: %s", resp.StatusCode, resp.Status))
+		}
 		return "", NewNetworkError(fmt.Errorf("HTTP %d: %s", resp.StatusCode, resp.Status))
 	}
 
@@ -99,7 +110,7 @@ func (api *HumbleApi) get(url string, rsc bool) (string, error) {
 
 // ListBundleKeys fetches all bundle keys (library item ids) for the user.
 func (api *HumbleApi) ListBundleKeys() ([]string, error) {
-	payload, err := api.get(libraryURL, true)
+	payload, err := api.get(api.base+libraryPath, true)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +134,7 @@ func (api *HumbleApi) ListBundleKeys() ([]string, error) {
 // The library page carries only id, title and type per bundle; sizes and claim
 // state require opening the bundle (see ReadBundle).
 func (api *HumbleApi) ListBundles() ([]models.Bundle, error) {
-	payload, err := api.get(libraryURL, true)
+	payload, err := api.get(api.base+libraryPath, true)
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +174,7 @@ func libraryItem(html string) map[string]any {
 // ReadBundle fetches details for a specific bundle, including the signed
 // download URLs embedded in the bundle page.
 func (api *HumbleApi) ReadBundle(productKey string) (*models.Bundle, error) {
-	html, err := api.get(libraryURL+"/"+productKey, false)
+	html, err := api.get(api.base+libraryPath+"/"+productKey, false)
 	if err != nil {
 		return nil, err
 	}
@@ -171,12 +182,15 @@ func (api *HumbleApi) ReadBundle(productKey string) (*models.Bundle, error) {
 	if item == nil {
 		return nil, NewBundleNotFoundError()
 	}
-	return bundleFromItem(productKey, item, api.productSignedURLs), nil
+	return bundleFromItem(productKey, item, api.productSignedURLs)
 }
 
 // bundleFromItem builds a bundle from a page's userLibraryItem. signedURLs
 // resolves the signed download URLs of one product when the page lacks them.
-func bundleFromItem(productKey string, item map[string]any, signedURLs func(bundleID, productID string) map[string]any) *models.Bundle {
+// It fails with an AuthError when a product has files but no signed URL can
+// be resolved, which is the reliable signal of a dead session key: unsigned
+// CDN URLs always answer 403.
+func bundleFromItem(productKey string, item map[string]any, signedURLs func(bundleID, productID string) map[string]any) (*models.Bundle, error) {
 	bundle := &models.Bundle{Gamekey: productKey, TpkdDict: map[string]any{}}
 	if title, ok := item["title"].(string); ok {
 		bundle.Details.HumanName = title
@@ -188,7 +202,7 @@ func bundleFromItem(productKey string, item map[string]any, signedURLs func(bund
 
 	entitlements, _ := item["entitlements"].(map[string]any)
 	if entitlements == nil {
-		return bundle
+		return bundle, nil
 	}
 
 	// Product keys (steam, origin, ...).
@@ -213,7 +227,13 @@ func bundleFromItem(productKey string, item map[string]any, signedURLs func(bund
 		bundle.TpkdDict["all_tpks"] = tpks
 	}
 
-	// DRM-free downloads.
+	// DRM-free downloads. A dead session fails signing for every product
+	// in the bundle. A bundle where some products sign and others do not
+	// is a per-item problem, not auth: measured live on a valid session
+	// on 2026-12-19. Only a bundle whose files resolve to no signed URL
+	// at all reads as a dead session.
+	productsWithFiles := 0
+	productsResolved := 0
 	for _, raw := range asSlice(entitlements["downloads"]) {
 		download, ok := raw.(map[string]any)
 		if !ok {
@@ -229,10 +249,16 @@ func bundleFromItem(productKey string, item map[string]any, signedURLs func(bund
 
 		productID, _ := download["id"].(string)
 		signedByKey := signedURLsFrom(download["signedUrls"])
-		if len(signedByKey) == 0 && signedURLs != nil {
+		if len(asSlice(download["downloads"])) > 0 {
+			productsWithFiles++
+		}
+		if len(signedByKey) == 0 && signedURLs != nil && len(asSlice(download["downloads"])) > 0 {
 			// The bundle page only carries signed URLs for some bundles; the
 			// product page always does.
 			signedByKey = signedURLs(productKey, productID)
+		}
+		if len(signedByKey) > 0 {
+			productsResolved++
 		}
 
 		productDownload := models.ProductDownload{}
@@ -286,13 +312,20 @@ func bundleFromItem(productKey string, item map[string]any, signedURLs func(bund
 		bundle.Products = append(bundle.Products, product)
 	}
 
-	return bundle
+	if signedURLs != nil && productsWithFiles > 0 && productsResolved == 0 {
+		return nil, &ApiError{
+			Type:    AuthError,
+			Message: "could not get signed download URL; is the session key still valid?",
+		}
+	}
+
+	return bundle, nil
 }
 
 // Summary returns the product titles and key states of a bundle without
 // resolving download URLs. Used by search and the claimed filter.
 func (api *HumbleApi) Summary(bundleID string) ([]string, []models.ProductKey, uint64, error) {
-	html, err := api.get(libraryURL+"/"+bundleID, false)
+	html, err := api.get(api.base+libraryPath+"/"+bundleID, false)
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -435,7 +468,16 @@ func libraryItems(payload string) ([]map[string]any, error) {
 		}
 		return items, nil
 	}
-	return nil, NewDeserializeError(fmt.Errorf("bundleItems not found in library payload"))
+	// Measured live 2026-12-19: with a dead session key Humble answers the
+	// library page with HTTP 200 and a guest payload without bundleItems.
+	// Reading this as a dead session lets bulk-download abort instead of
+	// retrying the whole library; it also covers a site change that renames
+	// bundleItems, where checking the session key is still the first thing a
+	// user would try.
+	return nil, &ApiError{
+		Type:    AuthError,
+		Message: "the library page lists no bundles; is the session key still valid?",
+	}
 }
 
 // extractNextPayload concatenates the inline RSC flight chunks of an HTML page.
@@ -565,7 +607,7 @@ func (api *HumbleApi) productSignedURLs(bundleID, productID string) map[string]a
 	}
 
 	// 1. Try the product page first (cheap and works for many products).
-	if html, err := api.get(libraryURL+"/content/"+productID, false); err == nil {
+	if html, err := api.get(api.base+libraryPath+"/content/"+productID, false); err == nil {
 		for _, row := range parseFlight(extractNextPayload(html)) {
 			container := findMapWithKey(row, "signedUrls")
 			if container == nil {
@@ -591,7 +633,7 @@ func (api *HumbleApi) signedURLsActionID(bundleID string) (string, error) {
 	if api.signedURLsAction != "" {
 		return api.signedURLsAction, nil
 	}
-	html, err := api.get(libraryURL+"/"+bundleID, false)
+	html, err := api.get(api.base+libraryPath+"/"+bundleID, false)
 	if err != nil {
 		return "", err
 	}
@@ -617,7 +659,7 @@ func (api *HumbleApi) callSignedURLsAction(bundleID, productID, actionID string)
 	if err != nil {
 		return nil
 	}
-	req, err := http.NewRequest("POST", libraryURL+"/"+bundleID, strings.NewReader(string(body)))
+	req, err := http.NewRequest("POST", api.base+libraryPath+"/"+bundleID, strings.NewReader(string(body)))
 	if err != nil {
 		return nil
 	}
@@ -627,7 +669,7 @@ func (api *HumbleApi) callSignedURLsAction(bundleID, productID, actionID string)
 	req.Header.Set("Content-Type", "text/plain;charset=UTF-8")
 	req.Header.Set("Accept", "text/x-component")
 	req.Header.Set("Origin", baseURL)
-	req.Header.Set("Referer", libraryURL+"/"+bundleID)
+	req.Header.Set("Referer", api.base+libraryPath+"/"+bundleID)
 	api.addAuthCookie(req)
 
 	resp, err := api.client.Do(req)
