@@ -44,7 +44,9 @@ func HandleHTTPErrors(err error) error {
 	if apiErr.Type == api.AuthError {
 		if apiErr.Err != nil {
 			// A 401/403 page response: the message would be a bare status.
-			return fmt.Errorf("unauthorized: is the session key correct? %w", apiErr.Err)
+			// Wrap apiErr (not apiErr.Err) so the AuthError stays in the
+			// chain and DownloadBundles can abort on it.
+			return fmt.Errorf("unauthorized: is the session key correct? %w", apiErr)
 		}
 		// Signed URL resolution failed; Message already names the session key.
 		return apiErr

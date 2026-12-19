@@ -46,6 +46,11 @@ func TestHandleHTTPErrorsAuthError(t *testing.T) {
 		if !strings.Contains(got.Error(), "session key") {
 			t.Errorf("%s: message = %q, want it to contain %q", tc.name, got.Error(), "session key")
 		}
+		// The mapped error must stay auth-classified so bulk-download aborts
+		// on it; a wrap of apiErr.Err instead of apiErr drops it from the chain.
+		if !isAuthError(got) {
+			t.Errorf("%s: isAuthError(mapped) = false, want the AuthError kept in the chain", tc.name)
+		}
 	}
 }
 

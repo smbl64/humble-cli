@@ -352,3 +352,55 @@ func TestBundleFromItemResolverSuccess(t *testing.T) {
 		t.Errorf("web url = %q, want the signed URL", info.URL.Web)
 	}
 }
+
+// TestBundleFromItemInlineSignedURLsSkipResolver pins the short-circuit: when
+// the page already carries inline signedUrls, a resolver that would fail must
+// never be consulted and no AuthError is raised. Without the
+// len(signedByKey)==0 gate, a resolver regression would false-abort valid
+// sessions whose pages carry URLs inline.
+func TestBundleFromItemInlineSignedURLsSkipResolver(t *testing.T) {
+	item := map[string]any{
+		"entitlements": map[string]any{
+			"downloads": []any{
+				map[string]any{
+					"type":  "download_drm_free",
+					"id":    "devops",
+					"title": "Go in Action",
+					"signedUrls": map[string]any{
+						"subproductMachineName": "devops",
+						"signedUrls": map[string]any{
+							"devops": map[string]any{
+								"ebook": map[string]any{
+									"goinaction.pdf": "https://cdn.example/inline?sig=1",
+								},
+							},
+						},
+					},
+					"downloads": []any{
+						map[string]any{
+							"key": "ebook",
+							"downloadStruct": []any{
+								map[string]any{
+									"name": "PDF",
+									"url": map[string]any{
+										"web": "goinaction.pdf",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	resolver := func(string, string) map[string]any { return nil }
+
+	bundle, err := bundleFromItem("devops-bundle", item, resolver)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	info := bundle.Products[0].Downloads[0].Items[0]
+	if info.URL.Web != "https://cdn.example/inline?sig=1" {
+		t.Errorf("web url = %q, want the inline signed URL", info.URL.Web)
+	}
+}
