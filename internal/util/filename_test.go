@@ -46,3 +46,24 @@ func TestExtractFilenameFromURL(t *testing.T) {
 		}
 	}
 }
+
+func TestIsDownloadURL(t *testing.T) {
+	tests := []struct {
+		input    string
+		expected bool
+	}{
+		{"https://cdn.humble.com/humblebundle/file.epub?t=st=1~exp=2~hmac=3", true},
+		{"http://example.com/file.pdf", true},
+		{"digital_document.epub", false},
+		{"", false},
+		{"https://", false},
+		{"ftp://example.com/file.pdf", false},
+	}
+
+	for _, tt := range tests {
+		result := IsDownloadURL(tt.input)
+		if result != tt.expected {
+			t.Errorf("IsDownloadURL(%q) = %v; want %v", tt.input, result, tt.expected)
+		}
+	}
+}

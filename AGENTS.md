@@ -203,6 +203,7 @@ Note: Dependabot and the old automerge workflow were removed (replaced by vulnch
 - Filenames are sanitized: invalid chars (`/\?%*:"|<>=;` and newline) replaced with a space
 - Progress bars show current/total bytes
 - Resume supported via HTTP Range headers
+- Files with no signed download link from Humble are skipped; failed downloads are listed at the end.
 
 ### CSV Output
 
