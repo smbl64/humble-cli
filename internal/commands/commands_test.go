@@ -1,0 +1,103 @@
+package commands
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/smbl64/humble-cli/v2/internal/api"
+)
+
+func TestIsAuthError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"plain error", errors.New("boom"), false},
+		{"auth error", api.NewAuthError(nil), true},
+		{"wrapped auth error", fmt.Errorf("bulk: %w", api.NewAuthError(nil)), true},
+		{"bundle not found", api.NewBundleNotFoundError(), false},
+	}
+	for _, tc := range cases {
+		if got := isAuthError(tc.err); got != tc.want {
+			t.Errorf("%s: isAuthError() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestHandleHTTPErrorsAuthError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"401 page case", api.NewAuthError(errors.New("HTTP 401: 401 Unauthorized"))},
+		{"signed url case", &api.ApiError{Type: api.AuthError, Message: "could not get signed download URL; is the session key still valid?"}},
+	}
+	for _, tc := range cases {
+		got := HandleHTTPErrors(tc.err)
+		if got == nil {
+			t.Fatalf("%s: expected error, got nil", tc.name)
+		}
+		if !strings.Contains(got.Error(), "session key") {
+			t.Errorf("%s: message = %q, want it to contain %q", tc.name, got.Error(), "session key")
+		}
+	}
+}
+
+// writeBundleList creates a bulk-download input file with the given content.
+func writeBundleList(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "bundles.csv")
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatalf("write bundle list: %v", err)
+	}
+	return path
+}
+
+func TestDownloadBundlesAbortsOnAuthError(t *testing.T) {
+	var called []string
+	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _ bool) error {
+		called = append(called, bundleKey)
+		return api.NewAuthError(nil)
+	}
+	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
+
+	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false)
+	if len(called) != 1 {
+		t.Errorf("calls = %v, want exactly 1 (abort on auth error)", called)
+	}
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+}
+
+func TestDownloadBundlesContinuesOnOtherErrors(t *testing.T) {
+	var called []string
+	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _ bool) error {
+		called = append(called, bundleKey)
+		return errors.New("boom")
+	}
+	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
+
+	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false)
+	if len(called) != 3 {
+		t.Errorf("calls = %v, want 3 (non-auth failures stay tolerated)", called)
+	}
+	if err == nil {
+		t.Fatal("expected non-nil error so the CLI exits non-zero")
+	}
+}
+
+func TestDownloadBundlesSuccess(t *testing.T) {
+	downloadBundleFn = func(string, []string, uint64, string, bool, bool) error { return nil }
+	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
+
+	if err := DownloadBundles(writeBundleList(t, "b1\nb2\n"), nil, 0, false, false); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
