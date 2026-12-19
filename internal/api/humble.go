@@ -227,7 +227,13 @@ func bundleFromItem(productKey string, item map[string]any, signedURLs func(bund
 		bundle.TpkdDict["all_tpks"] = tpks
 	}
 
-	// DRM-free downloads.
+	// DRM-free downloads. A dead session fails signing for every product
+	// in the bundle. A bundle where some products sign and others do not
+	// is a per-item problem, not auth: measured live on a valid session
+	// on 2026-12-19. Only a bundle whose files resolve to no signed URL
+	// at all reads as a dead session.
+	productsWithFiles := 0
+	productsResolved := 0
 	for _, raw := range asSlice(entitlements["downloads"]) {
 		download, ok := raw.(map[string]any)
 		if !ok {
@@ -243,17 +249,16 @@ func bundleFromItem(productKey string, item map[string]any, signedURLs func(bund
 
 		productID, _ := download["id"].(string)
 		signedByKey := signedURLsFrom(download["signedUrls"])
+		if len(asSlice(download["downloads"])) > 0 {
+			productsWithFiles++
+		}
 		if len(signedByKey) == 0 && signedURLs != nil && len(asSlice(download["downloads"])) > 0 {
 			// The bundle page only carries signed URLs for some bundles; the
-			// product page always does. If neither resolves while the product
-			// has files, the session key is almost certainly dead.
+			// product page always does.
 			signedByKey = signedURLs(productKey, productID)
-			if len(signedByKey) == 0 {
-				return nil, &ApiError{
-					Type:    AuthError,
-					Message: "could not get signed download URL; is the session key still valid?",
-				}
-			}
+		}
+		if len(signedByKey) > 0 {
+			productsResolved++
 		}
 
 		productDownload := models.ProductDownload{}
@@ -305,6 +310,13 @@ func bundleFromItem(productKey string, item map[string]any, signedURLs func(bund
 		}
 		product.Downloads = []models.ProductDownload{productDownload}
 		bundle.Products = append(bundle.Products, product)
+	}
+
+	if signedURLs != nil && productsWithFiles > 0 && productsResolved == 0 {
+		return nil, &ApiError{
+			Type:    AuthError,
+			Message: "could not get signed download URL; is the session key still valid?",
+		}
 	}
 
 	return bundle, nil

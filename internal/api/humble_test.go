@@ -379,6 +379,85 @@ func TestBundleFromItemResolverSuccess(t *testing.T) {
 	}
 }
 
+// TestBundleFromItemPartialResolutionIsNotAuthError pins the live case
+// measured 2026-12-19 on a VALID session: a bundle where one product carries
+// signed URLs and another resolves nothing. That is a per-item failure, not a
+// dead session: the bundle must be returned with the resolvable product
+// signed and the other falling back to unsigned URLs (the downloader fails
+// that item fast, without retry). Only a bundle where NO product resolves
+// reads as a dead session.
+func TestBundleFromItemPartialResolutionIsNotAuthError(t *testing.T) {
+	item := map[string]any{
+		"entitlements": map[string]any{
+			"downloads": []any{
+				map[string]any{
+					"type":  "download_drm_free",
+					"id":    "abtesting",
+					"title": "Practical A/B Testing",
+					"signedUrls": map[string]any{
+						"subproductMachineName": "abtesting",
+						"signedUrls": map[string]any{
+							"abtesting": map[string]any{
+								"ebook": map[string]any{
+									"practical.pdf.torrent": "https://cdn.example/ab.pdf.torrent?sig=1",
+								},
+							},
+						},
+					},
+					"downloads": []any{
+						map[string]any{
+							"key": "ebook",
+							"downloadStruct": []any{
+								map[string]any{
+									"name": "PDF",
+									"url": map[string]any{
+										"bittorrent": "practical.pdf.torrent",
+									},
+								},
+							},
+						},
+					},
+				},
+				map[string]any{
+					"type":  "download_drm_free",
+					"id":    "strategy",
+					"title": "Software Strategy",
+					"downloads": []any{
+						map[string]any{
+							"key": "ebook",
+							"downloadStruct": []any{
+								map[string]any{
+									"name": "PDF",
+									"url": map[string]any{
+										"bittorrent": "strategy.pdf.torrent",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	resolver := func(string, string) map[string]any { return nil }
+
+	bundle, err := bundleFromItem("tech-bundle", item, resolver)
+	if err != nil {
+		t.Fatalf("partial resolution on a valid session must not error, got %v", err)
+	}
+	if len(bundle.Products) != 2 {
+		t.Fatalf("products = %d, want 2", len(bundle.Products))
+	}
+	signed := bundle.Products[0].Downloads[0].Items[0]
+	if signed.URL.Bittorrent != "https://cdn.example/ab.pdf.torrent?sig=1" {
+		t.Errorf("resolvable product torrent = %q, want the signed URL", signed.URL.Bittorrent)
+	}
+	unsigned := bundle.Products[1].Downloads[0].Items[0]
+	if unsigned.URL.Bittorrent != "https://cdn.humble.com/humblebundle/strategy.pdf.torrent" {
+		t.Errorf("unresolvable product torrent = %q, want the unsigned fallback", unsigned.URL.Bittorrent)
+	}
+}
+
 // TestBundleFromItemInlineSignedURLsSkipResolver pins the short-circuit: when
 // the page already carries inline signedUrls, a resolver that would fail must
 // never be consulted and no AuthError is raised. Without the
