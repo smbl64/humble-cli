@@ -51,3 +51,14 @@ func ExtractFilenameFromURL(urlStr string) string {
 
 	return ""
 }
+
+// IsDownloadURL reports whether urlStr is an absolute http(s) URL. Humble
+// lists each file by a bare name and only some products come with a signed
+// CDN URL for it, so a bare name here means there is nothing to download.
+func IsDownloadURL(urlStr string) bool {
+	parsedURL, err := url.Parse(urlStr)
+	if err != nil {
+		return false
+	}
+	return (parsedURL.Scheme == "https" || parsedURL.Scheme == "http") && parsedURL.Host != ""
+}
