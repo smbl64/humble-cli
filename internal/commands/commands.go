@@ -472,6 +472,9 @@ func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumb
 		}
 	}
 
+	// Files Humble gives no download link for are skipped and reported at the end.
+	var unavailable []string
+
 	// Download products
 	for _, product := range products {
 		fmt.Println()
@@ -507,6 +510,16 @@ func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumb
 					downloadURL = dlInfo.URL.Bittorrent
 				}
 
+				if !util.IsDownloadURL(downloadURL) {
+					name := downloadURL
+					if name == "" {
+						name = dlInfo.Format
+					}
+					fmt.Printf("  Skipping '%s': Humble gave no download link for it\n", name)
+					unavailable = append(unavailable, fmt.Sprintf("%s: %s", product.HumanName, name))
+					continue
+				}
+
 				// Extract filename
 				filename := util.ExtractFilenameFromURL(downloadURL)
 				if filename == "" {
@@ -524,6 +537,10 @@ func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumb
 		}
 	}
 
+	if len(unavailable) > 0 {
+		return fmt.Errorf("no download link from Humble for %d file(s), which were skipped:\n  %s",
+			len(unavailable), strings.Join(unavailable, "\n  "))
+	}
 	return nil
 }
 
