@@ -339,7 +339,7 @@ func unresolvableSignedURLsItem() map[string]any {
 }
 
 func TestBundleFromItemUnresolvableSignedURLsIsAuthError(t *testing.T) {
-	resolver := func(string, string) map[string]any { return nil }
+	resolver := func(string, string) (map[string]any, error) { return nil, nil }
 
 	bundle, err := bundleFromItem("devops-bundle", unresolvableSignedURLsItem(), resolver)
 	if bundle != nil {
@@ -358,12 +358,12 @@ func TestBundleFromItemUnresolvableSignedURLsIsAuthError(t *testing.T) {
 }
 
 func TestBundleFromItemResolverSuccess(t *testing.T) {
-	resolver := func(string, string) map[string]any {
+	resolver := func(string, string) (map[string]any, error) {
 		return map[string]any{
 			"ebook": map[string]any{
 				"goinaction.pdf": "https://cdn.example/signed",
 			},
-		}
+		}, nil
 	}
 
 	bundle, err := bundleFromItem("devops-bundle", unresolvableSignedURLsItem(), resolver)
@@ -439,7 +439,7 @@ func TestBundleFromItemPartialResolutionIsNotAuthError(t *testing.T) {
 			},
 		},
 	}
-	resolver := func(string, string) map[string]any { return nil }
+	resolver := func(string, string) (map[string]any, error) { return nil, nil }
 
 	bundle, err := bundleFromItem("tech-bundle", item, resolver)
 	if err != nil {
@@ -498,7 +498,7 @@ func TestBundleFromItemInlineSignedURLsSkipResolver(t *testing.T) {
 			},
 		},
 	}
-	resolver := func(string, string) map[string]any { return nil }
+	resolver := func(string, string) (map[string]any, error) { return nil, nil }
 
 	bundle, err := bundleFromItem("devops-bundle", item, resolver)
 	if err != nil {
@@ -507,5 +507,126 @@ func TestBundleFromItemInlineSignedURLsSkipResolver(t *testing.T) {
 	info := bundle.Products[0].Downloads[0].Items[0]
 	if info.URL.Web != "https://cdn.example/inline?sig=1" {
 		t.Errorf("web url = %q, want the inline signed URL", info.URL.Web)
+	}
+}
+
+// ---- Issue #235: rate limiting must not be read as a dead session key ----
+
+// TestBundleFromItemRateLimitedSigningIsNetworkError pins that a bundle whose
+// signing requests Humble answers with 429 fails as a NETWORK error:
+// bulk-download reports the bundle and continues instead of aborting the run.
+func TestBundleFromItemRateLimitedSigningIsNetworkError(t *testing.T) {
+	resolver := func(string, string) (map[string]any, error) {
+		return nil, NewNetworkError(errors.New("HTTP 429: 429 Too Many Requests"))
+	}
+
+	bundle, err := bundleFromItem("devops-bundle", unresolvableSignedURLsItem(), resolver)
+	if bundle != nil {
+		t.Errorf("bundle = %#v, want nil", bundle)
+	}
+	var apiErr *ApiError
+	if !errors.As(err, &apiErr) {
+		t.Fatalf("expected *ApiError, got %v", err)
+	}
+	if apiErr.Type != NetworkError {
+		t.Fatalf("Type = %v, want NetworkError (bulk-download must not abort)", apiErr.Type)
+	}
+	if !strings.Contains(err.Error(), "429") || !strings.Contains(err.Error(), "rate limiting") {
+		t.Errorf("Error() = %q, want it to name the status and rate limiting", err.Error())
+	}
+}
+
+// TestBundleFromItemSigningAuthFailureStaysAuthError pins the other side of
+// the split: a 401/403 from a signing call really is a dead session and must
+// keep the AuthError so bulk-download aborts.
+func TestBundleFromItemSigningAuthFailureStaysAuthError(t *testing.T) {
+	resolver := func(string, string) (map[string]any, error) {
+		return nil, NewAuthError(errors.New("HTTP 401: 401 Unauthorized"))
+	}
+
+	_, err := bundleFromItem("devops-bundle", unresolvableSignedURLsItem(), resolver)
+	var apiErr *ApiError
+	if !errors.As(err, &apiErr) || apiErr.Type != AuthError {
+		t.Fatalf("err = %v, want AuthError (dead session keeps the abort path)", err)
+	}
+}
+
+// TestCallSignedURLsActionRetries429ThenSucceeds pins the backoff: a 429 with
+// Retry-After is waited out and the action is retried, like the browser's
+// download button would.
+func TestCallSignedURLsActionRetries429ThenSucceeds(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if hits == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		w.Header().Set("Content-Type", "text/x-component")
+		w.Write([]byte(`1:{"signedUrls":{"subproductMachineName":"devops","signedUrls":{"devops":{"ebook":{"goinaction.pdf":"https://cdn.example/signed"}}}}}` + "\n"))
+	}))
+	defer srv.Close()
+
+	client := NewAtBaseURL("key", srv.URL)
+	entry, err := client.callSignedURLsAction("devops-bundle", "devops", strings.Repeat("ab", 20))
+	if err != nil {
+		t.Fatalf("err = %v, want success after retry", err)
+	}
+	byURL, ok := entry["ebook"].(map[string]any)
+	if !ok || byURL["goinaction.pdf"] != "https://cdn.example/signed" {
+		t.Fatalf("entry = %#v, want the signed URL", entry)
+	}
+	if hits != 2 {
+		t.Errorf("action hits = %d, want 2 (one retry after Retry-After)", hits)
+	}
+}
+
+// TestCallSignedURLsActionPersistent429IsNetworkError pins the give-up path:
+// after the attempts run out the caller gets a NetworkError naming the 429,
+// not a silent nil that bundleFromItem would blame on the session key.
+func TestCallSignedURLsActionPersistent429IsNetworkError(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	client := NewAtBaseURL("key", srv.URL)
+	entry, err := client.callSignedURLsAction("devops-bundle", "devops", strings.Repeat("ab", 20))
+	if entry != nil {
+		t.Errorf("entry = %#v, want nil", entry)
+	}
+	var apiErr *ApiError
+	if !errors.As(err, &apiErr) || apiErr.Type != NetworkError {
+		t.Fatalf("err = %v, want NetworkError", err)
+	}
+	if !strings.Contains(err.Error(), "429") {
+		t.Errorf("Error() = %q, want it to name status 429", err.Error())
+	}
+	if hits != signedActionAttempts {
+		t.Errorf("hits = %d, want %d attempts", hits, signedActionAttempts)
+	}
+}
+
+// TestProductSignedURLsReportsRateLimitedPages pins that when every request
+// the resolver makes is rate limited, the failure is reported as an error
+// instead of being swallowed into nil.
+func TestProductSignedURLsReportsRateLimitedPages(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	client := NewAtBaseURL("key", srv.URL)
+	entry, err := client.productSignedURLs("devops-bundle", "devops")
+	if entry != nil {
+		t.Errorf("entry = %#v, want nil", entry)
+	}
+	var apiErr *ApiError
+	if !errors.As(err, &apiErr) || apiErr.Type != NetworkError {
+		t.Fatalf("err = %v, want NetworkError so bundleFromItem does not blame the session key", err)
 	}
 }

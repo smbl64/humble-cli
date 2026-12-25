@@ -98,6 +98,26 @@ func TestDownloadBundlesContinuesOnOtherErrors(t *testing.T) {
 	}
 }
 
+// TestDownloadBundlesContinuesOnRateLimitError pins issue #235: a bundle that
+// failed because Humble rate limited the signed-URL requests must be reported
+// and skipped, not abort the whole bulk run like a dead session does.
+func TestDownloadBundlesContinuesOnRateLimitError(t *testing.T) {
+	var called []string
+	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _ bool) error {
+		called = append(called, bundleKey)
+		return api.NewNetworkError(errors.New("Humble refused to sign download URLs: HTTP 429: 429 Too Many Requests (rate limiting)"))
+	}
+	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
+
+	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false)
+	if len(called) != 3 {
+		t.Errorf("calls = %v, want 3 (a rate-limited bundle must not abort the bulk run)", called)
+	}
+	if err == nil {
+		t.Fatal("expected non-nil error so the CLI exits non-zero")
+	}
+}
+
 func TestDownloadBundlesSuccess(t *testing.T) {
 	downloadBundleFn = func(string, []string, uint64, string, bool, bool) error { return nil }
 	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
