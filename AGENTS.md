@@ -179,6 +179,12 @@ Note: Dependabot and the old automerge workflow were removed (replaced by vulnch
 - Requests fetch RSC payloads (`RSC: 1`, `Accept: text/x-component`) or HTML and parse embedded JSON
 - The library page lacks product names, sizes, and key states for some bundles, so `enrichBundles` fetches one summary page per bundle (see Concurrency)
 
+### Rate Limiting vs Dead Session
+
+- Heavy library use makes Humble answer signed-URL requests with HTTP 429; `callSignedURLsAction` retries (3 attempts, honoring `Retry-After`, one shared 5-minute wait budget per bundle, each wait capped at 2 minutes)
+- Status classification: 429/5xx/transport failures surface as NetworkError ("Humble may be rate limiting; try again later") so bulk-download reports the bundle and continues; 401/403 surface as AuthError; a page served with no signed URLs, or other statuses, read as a dead session and abort the run (see `bundleFromItem`, `callSignedURLsAction`)
+- `ApiError.Status` carries the HTTP status so classification never string-matches messages
+
 ### Session Key Required
 
 - Most commands require `~/.humble-cli-key` to exist

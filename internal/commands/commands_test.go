@@ -98,6 +98,43 @@ func TestDownloadBundlesContinuesOnOtherErrors(t *testing.T) {
 	}
 }
 
+// TestDownloadBundlesContinuesOnRateLimitError pins issue #235: a bundle that
+// failed because Humble rate limited the signed-URL requests must be reported
+// and skipped, not abort the whole bulk run like a dead session does.
+func TestDownloadBundlesContinuesOnRateLimitError(t *testing.T) {
+	var called []string
+	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _ bool) error {
+		called = append(called, bundleKey)
+		return api.NewNetworkError(errors.New("Humble refused to sign download URLs: HTTP 429: 429 Too Many Requests (rate limiting)"))
+	}
+	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
+
+	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false)
+	if len(called) != 3 {
+		t.Errorf("calls = %v, want 3 (a rate-limited bundle must not abort the bulk run)", called)
+	}
+	if err == nil {
+		t.Fatal("expected non-nil error so the CLI exits non-zero")
+	}
+}
+
+// TestHandleHTTPErrorsRateLimitedPassesThrough pins that the rate-limited
+// signing failure keeps its own message: the 429 wording must not be
+// remapped into the "session key" or "bundle key" advice.
+func TestHandleHTTPErrorsRateLimitedPassesThrough(t *testing.T) {
+	err := api.NewNetworkError(errors.New("could not get signed download URLs: HTTP 429: 429 Too Many Requests (Humble may be rate limiting; try again later)"))
+	got := HandleHTTPErrors(err)
+	if got == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !strings.Contains(got.Error(), "rate limiting") {
+		t.Errorf("message = %q, want the rate-limiting explanation kept", got.Error())
+	}
+	if strings.Contains(got.Error(), "session key") || strings.Contains(got.Error(), "bundle key") {
+		t.Errorf("message = %q, want no session-key or bundle-key advice for a rate limit", got.Error())
+	}
+}
+
 func TestDownloadBundlesSuccess(t *testing.T) {
 	downloadBundleFn = func(string, []string, uint64, string, bool, bool) error { return nil }
 	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
