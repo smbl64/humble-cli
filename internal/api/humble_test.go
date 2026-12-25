@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseFlight(t *testing.T) {
@@ -551,6 +552,69 @@ func TestBundleFromItemSigningAuthFailureStaysAuthError(t *testing.T) {
 	}
 }
 
+// TestBundleFromItemPartialResolutionRateLimited pins the accepted
+// degradation: on a live session one rate-limited product among resolved
+// ones does NOT fail the bundle; its files fall back to unsigned names and
+// the downloader's no-download-link skip (#234) reports them at the end.
+func TestBundleFromItemPartialResolutionRateLimited(t *testing.T) {
+	item := map[string]any{
+		"entitlements": map[string]any{
+			"downloads": []any{
+				map[string]any{
+					"type":  "download_drm_free",
+					"id":    "alpha",
+					"title": "Alpha",
+					"signedUrls": map[string]any{
+						"subproductMachineName": "alpha",
+						"signedUrls": map[string]any{
+							"alpha": map[string]any{
+								"ebook": map[string]any{"alpha.pdf": "https://cdn.example/alpha.pdf?sig=1"},
+							},
+						},
+					},
+					"downloads": []any{
+						map[string]any{
+							"key":            "ebook",
+							"downloadStruct": []any{map[string]any{"name": "PDF", "url": map[string]any{"web": "alpha.pdf"}}},
+						},
+					},
+				},
+				map[string]any{
+					"type":  "download_drm_free",
+					"id":    "beta",
+					"title": "Beta",
+					"downloads": []any{
+						map[string]any{
+							"key":            "ebook",
+							"downloadStruct": []any{map[string]any{"name": "PDF", "url": map[string]any{"web": "beta.pdf"}}},
+						},
+					},
+				},
+			},
+		},
+	}
+	resolver := func(_ string, productID string) (map[string]any, error) {
+		if productID == "beta" {
+			return nil, NewNetworkError(errors.New("HTTP 429: 429 Too Many Requests"))
+		}
+		return nil, nil
+	}
+
+	bundle, err := bundleFromItem("mix-bundle", item, resolver)
+	if err != nil {
+		t.Fatalf("partial resolution with one rate-limited product must not fail the bundle: %v", err)
+	}
+	if len(bundle.Products) != 2 {
+		t.Fatalf("products = %d, want 2", len(bundle.Products))
+	}
+	if got := bundle.Products[0].Downloads[0].Items[0].URL.Web; got != "https://cdn.example/alpha.pdf?sig=1" {
+		t.Errorf("resolved product url = %q", got)
+	}
+	if got := bundle.Products[1].Downloads[0].Items[0].URL.Web; got != "beta.pdf" {
+		t.Errorf("rate-limited product url = %q, want the bare name for the skip path", got)
+	}
+}
+
 // TestCallSignedURLsActionRetries429ThenSucceeds pins the backoff: a 429 with
 // Retry-After is waited out and the action is retried, like the browser's
 // download button would.
@@ -628,5 +692,161 @@ func TestProductSignedURLsReportsRateLimitedPages(t *testing.T) {
 	var apiErr *ApiError
 	if !errors.As(err, &apiErr) || apiErr.Type != NetworkError {
 		t.Fatalf("err = %v, want NetworkError so bundleFromItem does not blame the session key", err)
+	}
+}
+
+// TestCallSignedURLsAction5xxIsNetworkError pins that a server failure is a
+// NetworkError, not the silent nil that made bundleFromItem blame the
+// session key and abort bulk-download.
+func TestCallSignedURLsAction5xxIsNetworkError(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	client := NewAtBaseURL("key", srv.URL)
+	entry, err := client.callSignedURLsAction("devops-bundle", "devops", strings.Repeat("ab", 20))
+	if entry != nil {
+		t.Errorf("entry = %#v, want nil", entry)
+	}
+	var apiErr *ApiError
+	if !errors.As(err, &apiErr) || apiErr.Type != NetworkError {
+		t.Fatalf("err = %v, want NetworkError", err)
+	}
+	if !strings.Contains(err.Error(), "503") {
+		t.Errorf("Error() = %q, want it to name status 503", err.Error())
+	}
+	if apiErr.Status != http.StatusServiceUnavailable {
+		t.Errorf("Status = %d, want 503", apiErr.Status)
+	}
+	if hits != 1 {
+		t.Errorf("hits = %d, want 1 (5xx is not retried, only 429)", hits)
+	}
+}
+
+// TestCallSignedURLsActionForbiddenIsAuthError pins that 401/403 from the
+// action is a dead session: an AuthError, so bulk-download aborts.
+func TestCallSignedURLsActionForbiddenIsAuthError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	client := NewAtBaseURL("key", srv.URL)
+	_, err := client.callSignedURLsAction("devops-bundle", "devops", strings.Repeat("ab", 20))
+	var apiErr *ApiError
+	if !errors.As(err, &apiErr) || apiErr.Type != AuthError {
+		t.Fatalf("err = %v, want AuthError", err)
+	}
+}
+
+// TestCallSignedURLsActionUnknownStatusStaysUnresolved pins the other side:
+// a 404 (e.g. stale server-action id) stays the silent no-URLs answer, so
+// the dead-session heuristic is neither weakened nor falsely triggered.
+func TestCallSignedURLsActionUnknownStatusStaysUnresolved(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	client := NewAtBaseURL("key", srv.URL)
+	entry, err := client.callSignedURLsAction("devops-bundle", "devops", strings.Repeat("ab", 20))
+	if entry != nil || err != nil {
+		t.Fatalf("entry, err = %#v, %v, want nil, nil", entry, err)
+	}
+}
+
+// TestCallSignedURLsActionZeroRetryAfterIsImmediate pins that Retry-After: 0
+// is honored as "retry now" instead of falling back to the 5s default.
+func TestCallSignedURLsActionZeroRetryAfterIsImmediate(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Retry-After", "0")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	client := NewAtBaseURL("key", srv.URL)
+	start := time.Now()
+	_, err := client.callSignedURLsAction("devops-bundle", "devops", strings.Repeat("ab", 20))
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected error after exhausted retries")
+	}
+	if hits != signedActionAttempts {
+		t.Errorf("hits = %d, want %d", hits, signedActionAttempts)
+	}
+	if elapsed > time.Second {
+		t.Errorf("elapsed = %v, want under 1s for Retry-After: 0", elapsed)
+	}
+}
+
+// TestSignedURLsWaitBudgetPerBundle pins the per-bundle bound: waits across
+// ALL signing calls of one bundle are capped by the remaining budget, so a
+// fully rate-limited bundle with many products gives up fast instead of
+// parking the bulk run.
+func TestSignedURLsWaitBudgetPerBundle(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Retry-After", "2")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	client := NewAtBaseURL("key", srv.URL)
+	client.signedWaitsLeft = 3 * time.Second
+
+	if _, err := client.callSignedURLsAction("devops-bundle", "devops-1", strings.Repeat("ab", 20)); err == nil {
+		t.Fatal("first product: want NetworkError after budget is spent")
+	}
+	firstHits := hits
+	if firstHits != signedActionAttempts {
+		t.Errorf("first product hits = %d, want %d (one wait cut short by the budget)", firstHits, signedActionAttempts)
+	}
+
+	if _, err := client.callSignedURLsAction("devops-bundle", "devops-2", strings.Repeat("ab", 20)); err == nil {
+		t.Fatal("second product: want NetworkError with the budget exhausted")
+	}
+	if hits != firstHits+1 {
+		t.Errorf("second product hits = %d, want 1 (no retries left once the budget is empty)", hits-firstHits)
+	}
+}
+
+// TestProductSignedURLsActionRateLimited pins the full offline resolver path
+// to the server action: product page serves fine but carries no signed
+// URLs, the action id comes from a served chunk, and the action answers 429.
+// The failure must surface as a NetworkError naming 429.
+func TestProductSignedURLsActionRateLimited(t *testing.T) {
+	actionID := strings.Repeat("ab", 20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+		case strings.HasPrefix(r.URL.Path, "/_next/static/chunks/"):
+			w.Write([]byte(`x createServerReference)("` + actionID + `", void 0, null, "getSignedUrlsForEntitlements"`))
+		case r.URL.Path == "/home/library/devops-bundle":
+			w.Write([]byte(`<html><script src="/_next/static/chunks/app/action-x.js"></script></html>`))
+		default:
+			w.Write([]byte("<html>no inline signedUrls</html>"))
+		}
+	}))
+	defer srv.Close()
+
+	client := NewAtBaseURL("key", srv.URL)
+	entry, err := client.productSignedURLs("devops-bundle", "devops")
+	if entry != nil {
+		t.Errorf("entry = %#v, want nil", entry)
+	}
+	var apiErr *ApiError
+	if !errors.As(err, &apiErr) || apiErr.Type != NetworkError {
+		t.Fatalf("err = %v, want NetworkError", err)
+	}
+	if !strings.Contains(err.Error(), "429") {
+		t.Errorf("Error() = %q, want it to name status 429", err.Error())
 	}
 }

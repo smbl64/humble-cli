@@ -181,8 +181,9 @@ Note: Dependabot and the old automerge workflow were removed (replaced by vulnch
 
 ### Rate Limiting vs Dead Session
 
-- Heavy library use makes Humble answer signed-URL requests with HTTP 429; `callSignedURLsAction` retries (3 attempts, honoring `Retry-After`, capped at 2 minutes)
-- A refused signing request (429/5xx) fails that bundle as a NetworkError ("Humble is rate limiting this account"), so bulk-download reports it and continues; only pages that serve no signed URLs at all, or 401/403, read as a dead session and abort the run (see `bundleFromItem`)
+- Heavy library use makes Humble answer signed-URL requests with HTTP 429; `callSignedURLsAction` retries (3 attempts, honoring `Retry-After`, one shared 5-minute wait budget per bundle, each wait capped at 2 minutes)
+- Status classification: 429/5xx/transport failures surface as NetworkError ("Humble may be rate limiting; try again later") so bulk-download reports the bundle and continues; 401/403 surface as AuthError; a page served with no signed URLs, or other statuses, read as a dead session and abort the run (see `bundleFromItem`, `callSignedURLsAction`)
+- `ApiError.Status` carries the HTTP status so classification never string-matches messages
 
 ### Session Key Required
 

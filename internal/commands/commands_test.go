@@ -118,6 +118,23 @@ func TestDownloadBundlesContinuesOnRateLimitError(t *testing.T) {
 	}
 }
 
+// TestHandleHTTPErrorsRateLimitedPassesThrough pins that the rate-limited
+// signing failure keeps its own message: the 429 wording must not be
+// remapped into the "session key" or "bundle key" advice.
+func TestHandleHTTPErrorsRateLimitedPassesThrough(t *testing.T) {
+	err := api.NewNetworkError(errors.New("could not get signed download URLs: HTTP 429: 429 Too Many Requests (Humble may be rate limiting; try again later)"))
+	got := HandleHTTPErrors(err)
+	if got == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !strings.Contains(got.Error(), "rate limiting") {
+		t.Errorf("message = %q, want the rate-limiting explanation kept", got.Error())
+	}
+	if strings.Contains(got.Error(), "session key") || strings.Contains(got.Error(), "bundle key") {
+		t.Errorf("message = %q, want no session-key or bundle-key advice for a rate limit", got.Error())
+	}
+}
+
 func TestDownloadBundlesSuccess(t *testing.T) {
 	downloadBundleFn = func(string, []string, uint64, string, bool, bool) error { return nil }
 	t.Cleanup(func() { downloadBundleFn = DownloadBundle })

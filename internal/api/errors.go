@@ -17,6 +17,9 @@ type ApiError struct {
 	Type    ErrorType
 	Message string
 	Err     error
+	// Status is the HTTP status that produced the error, 0 when the error
+	// is not an HTTP answer (transport failures, parse errors).
+	Status int
 }
 
 func (e *ApiError) Error() string {

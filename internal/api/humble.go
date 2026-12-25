@@ -24,10 +24,13 @@ const (
 	nextPushMarker = "self.__next_f.push([1,"
 
 	// Signed URL requests get a bounded retry so a burst of server-side rate
-	// limiting (issue #235) is waited out instead of failing the bundle.
+	// limiting (issue #235) is waited out instead of failing the bundle. The
+	// waits of ALL products in one bundle share one budget, so a fully
+	// rate-limited bundle gives up in bounded time.
 	signedActionAttempts   = 3
 	signedActionRetryDelay = 5 * time.Second
 	signedActionMaxWait    = 2 * time.Minute
+	signedWaitBudget       = 5 * time.Minute
 )
 
 var (
@@ -48,6 +51,9 @@ type HumbleApi struct {
 	base             string
 	client           *http.Client
 	signedURLsAction string
+	// signedWaitsLeft bounds the total sleeping one bundle may do waiting
+	// out rate limits (set at each ReadBundle; not for concurrent use).
+	signedWaitsLeft time.Duration
 }
 
 // New creates a new HumbleApi instance
@@ -59,8 +65,9 @@ func New(authKey string) *HumbleApi {
 // instead of humblebundle.com. Tests use it against httptest servers.
 func NewAtBaseURL(authKey, base string) *HumbleApi {
 	return &HumbleApi{
-		authKey: authKey,
-		base:    base,
+		authKey:         authKey,
+		base:            base,
+		signedWaitsLeft: signedWaitBudget,
 		client: &http.Client{
 			Timeout: defaultTimeout,
 		},
@@ -102,10 +109,15 @@ func (api *HumbleApi) get(url string, rsc bool) (string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		statusErr := fmt.Errorf("HTTP %d: %s", resp.StatusCode, resp.Status)
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			return "", NewAuthError(fmt.Errorf("HTTP %d: %s", resp.StatusCode, resp.Status))
+			apiErr := NewAuthError(statusErr)
+			apiErr.Status = resp.StatusCode
+			return "", apiErr
 		}
-		return "", NewNetworkError(fmt.Errorf("HTTP %d: %s", resp.StatusCode, resp.Status))
+		apiErr := NewNetworkError(statusErr)
+		apiErr.Status = resp.StatusCode
+		return "", apiErr
 	}
 
 	body, err := io.ReadAll(resp.Body)
@@ -181,6 +193,8 @@ func libraryItem(html string) map[string]any {
 // ReadBundle fetches details for a specific bundle, including the signed
 // download URLs embedded in the bundle page.
 func (api *HumbleApi) ReadBundle(productKey string) (*models.Bundle, error) {
+	// Each bundle gets its own bounded allowance for waiting out rate limits.
+	api.signedWaitsLeft = signedWaitBudget
 	html, err := api.get(api.base+libraryPath+"/"+productKey, false)
 	if err != nil {
 		return nil, err
@@ -340,7 +354,7 @@ func bundleFromItem(productKey string, item map[string]any, signedURLs func(bund
 			// Humble refused the signing requests: live session, rate
 			// limited or server trouble. A NetworkError keeps bulk-download
 			// on this bundle's failure list instead of aborting the run.
-			return nil, NewNetworkError(fmt.Errorf("could not get signed download URLs; Humble is rate limiting this account: %w", signingErr))
+			return nil, NewNetworkError(fmt.Errorf("could not get signed download URLs: %w (Humble may be rate limiting; try again later)", signingErr))
 		}
 		return nil, &ApiError{
 			Type:    AuthError,
@@ -648,7 +662,13 @@ func (api *HumbleApi) productSignedURLs(bundleID, productID string) (map[string]
 		if errors.As(err, &apiErr) && apiErr.Type == AuthError {
 			return nil, err
 		}
-		unavailableErr = err
+		// Only failures that say "Humble refused us" (rate limit, server
+		// error, transport) count as signing failures. A page that simply
+		// does not exist (404) answers the same for dead and live sessions,
+		// so it must not masquerade as rate limiting.
+		if apiErr == nil || apiErr.Status == 0 || apiErr.Status == http.StatusTooManyRequests || apiErr.Status >= 500 {
+			unavailableErr = err
+		}
 	} else {
 		for _, row := range parseFlight(extractNextPayload(html)) {
 			container := findMapWithKey(row, "signedUrls")
@@ -690,7 +710,7 @@ func (api *HumbleApi) signedURLsActionID(bundleID string) (string, error) {
 		return "", err
 	}
 	for _, chunk := range chunkURLs(html) {
-		js, err := api.get(baseURL+chunk, false)
+		js, err := api.get(api.base+chunk, false)
 		if err != nil {
 			continue
 		}
@@ -703,10 +723,14 @@ func (api *HumbleApi) signedURLsActionID(bundleID string) (string, error) {
 }
 
 // callSignedURLsAction asks the getSignedUrlsForEntitlements server action for
-// one product's signed URLs. A 429 answer (Humble rate limits heavy library
-// use) is retried up to signedActionAttempts, waiting the advertised
-// Retry-After; if every attempt is refused the caller gets a NetworkError so
-// the bundle is not blamed on the session key.
+// one product's signed URLs.
+//
+// Status classification matters: 429 (Humble rate limiting heavy library use)
+// is waited out and retried within the bundle's wait budget, then reported as
+// a NetworkError; 401/403 is reported as an AuthError (dead session); 5xx is
+// a NetworkError without retry; any other status is the silent "no signed
+// URLs" answer, exactly what a dead session yields, so the dead-session
+// heuristic keeps working for stale server-action ids.
 func (api *HumbleApi) callSignedURLsAction(bundleID, productID, actionID string) (map[string]any, error) {
 	tree, err := routerStateTree(bundleID)
 	if err != nil {
@@ -717,7 +741,6 @@ func (api *HumbleApi) callSignedURLsAction(bundleID, productID, actionID string)
 		return nil, nil
 	}
 
-	var rateLimitErr error
 	for attempt := 1; attempt <= signedActionAttempts; attempt++ {
 		req, err := http.NewRequest("POST", api.base+libraryPath+"/"+bundleID, strings.NewReader(string(body)))
 		if err != nil {
@@ -734,41 +757,71 @@ func (api *HumbleApi) callSignedURLsAction(bundleID, productID, actionID string)
 
 		resp, err := api.client.Do(req)
 		if err != nil {
-			return nil, nil
+			return nil, NewNetworkError(err)
 		}
 		raw, readErr := io.ReadAll(resp.Body)
 		resp.Body.Close()
-
-		if resp.StatusCode == http.StatusTooManyRequests {
-			rateLimitErr = NewNetworkError(fmt.Errorf("HTTP %d: %s", resp.StatusCode, resp.Status))
-			if attempt < signedActionAttempts {
-				time.Sleep(retryAfterDelay(resp))
-			}
-			continue
+		if readErr != nil {
+			return nil, NewNetworkError(readErr)
 		}
-		if resp.StatusCode != http.StatusOK || readErr != nil {
+
+		switch {
+		case resp.StatusCode == http.StatusOK:
+			for _, row := range parseFlight(string(raw)) {
+				container := findMapWithKey(row, "signedUrls")
+				if container == nil {
+					continue
+				}
+				if entry := signedURLsFrom(container["signedUrls"]); len(entry) > 0 {
+					return entry, nil
+				}
+			}
+			return nil, nil
+		case resp.StatusCode == http.StatusTooManyRequests:
+			if attempt == signedActionAttempts {
+				return nil, statusError(http.StatusTooManyRequests, resp.Status, NetworkError)
+			}
+			wait := retryAfterDelay(resp)
+			if api.signedWaitsLeft <= 0 {
+				// This bundle already spent its wait budget elsewhere;
+				// fail fast instead of parking the whole bulk run.
+				return nil, statusError(http.StatusTooManyRequests, resp.Status, NetworkError)
+			}
+			if wait > api.signedWaitsLeft {
+				wait = api.signedWaitsLeft
+			}
+			api.signedWaitsLeft -= wait
+			time.Sleep(wait)
+		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+			return nil, statusError(resp.StatusCode, resp.Status, AuthError)
+		case resp.StatusCode >= 500:
+			return nil, statusError(resp.StatusCode, resp.Status, NetworkError)
+		default:
 			return nil, nil
 		}
-		for _, row := range parseFlight(string(raw)) {
-			container := findMapWithKey(row, "signedUrls")
-			if container == nil {
-				continue
-			}
-			if entry := signedURLsFrom(container["signedUrls"]); len(entry) > 0 {
-				return entry, nil
-			}
-		}
-		return nil, nil
 	}
-	return nil, rateLimitErr
+	return nil, nil
 }
 
-// retryAfterDelay reads the Retry-After header (seconds), falling back to
-// signedActionRetryDelay and capped at signedActionMaxWait so one bundle
-// never parks a whole bulk run.
+// statusError builds an ApiError carrying the HTTP status for classification.
+func statusError(status int, statusText string, typ ErrorType) *ApiError {
+	err := fmt.Errorf("HTTP %d: %s", status, statusText)
+	var apiErr *ApiError
+	if typ == AuthError {
+		apiErr = NewAuthError(err)
+	} else {
+		apiErr = NewNetworkError(err)
+	}
+	apiErr.Status = status
+	return apiErr
+}
+
+// retryAfterDelay reads the Retry-After header (seconds, zero included),
+// falling back to signedActionRetryDelay and capped at signedActionMaxWait
+// so one answer cannot park a bundle on its own.
 func retryAfterDelay(resp *http.Response) time.Duration {
 	if value := resp.Header.Get("Retry-After"); value != "" {
-		if seconds, err := strconv.Atoi(value); err == nil && seconds > 0 {
+		if seconds, err := strconv.Atoi(value); err == nil && seconds >= 0 {
 			if d := time.Duration(seconds) * time.Second; d < signedActionMaxWait {
 				return d
 			}
