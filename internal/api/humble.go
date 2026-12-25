@@ -662,11 +662,10 @@ func (api *HumbleApi) productSignedURLs(bundleID, productID string) (map[string]
 		if errors.As(err, &apiErr) && apiErr.Type == AuthError {
 			return nil, err
 		}
-		// Only failures that say "Humble refused us" (rate limit, server
-		// error, transport) count as signing failures. A page that simply
-		// does not exist (404) answers the same for dead and live sessions,
-		// so it must not masquerade as rate limiting.
-		if apiErr == nil || apiErr.Status == 0 || apiErr.Status == http.StatusTooManyRequests || apiErr.Status >= 500 {
+		// Only refusals count as signing failures; a page that does not
+		// exist answers the same for live and dead sessions, so it must
+		// not masquerade as rate limiting.
+		if isSigningFailure(err) {
 			unavailableErr = err
 		}
 	} else {
@@ -684,7 +683,14 @@ func (api *HumbleApi) productSignedURLs(bundleID, productID string) (map[string]
 	// 2. Ask the server action the download button uses.
 	actionID, err := api.signedURLsActionID(bundleID)
 	if err != nil {
-		return nil, err
+		var apiErr *ApiError
+		if errors.As(err, &apiErr) && apiErr.Type == AuthError {
+			return nil, err
+		}
+		if isSigningFailure(err) {
+			return nil, err
+		}
+		return nil, unavailableErr
 	}
 	if actionID == "" {
 		return nil, unavailableErr
@@ -818,17 +824,30 @@ func statusError(status int, statusText string, typ ErrorType) *ApiError {
 
 // retryAfterDelay reads the Retry-After header (seconds, zero included),
 // falling back to signedActionRetryDelay and capped at signedActionMaxWait
-// so one answer cannot park a bundle on its own.
+// so one answer cannot park a bundle on its own. The cap is applied to the
+// seconds BEFORE the duration conversion: absurd values (1e10 s) would
+// otherwise overflow int64 nanoseconds into a negative wait.
 func retryAfterDelay(resp *http.Response) time.Duration {
 	if value := resp.Header.Get("Retry-After"); value != "" {
 		if seconds, err := strconv.Atoi(value); err == nil && seconds >= 0 {
-			if d := time.Duration(seconds) * time.Second; d < signedActionMaxWait {
-				return d
+			if seconds >= int(signedActionMaxWait/time.Second) {
+				return signedActionMaxWait
 			}
-			return signedActionMaxWait
+			return time.Duration(seconds) * time.Second
 		}
 	}
 	return signedActionRetryDelay
+}
+
+// isSigningFailure reports whether an api.get failure means "Humble refused
+// us" (rate limit, server error, transport) rather than "this page did not
+// exist", which answers the same for live and dead sessions.
+func isSigningFailure(err error) bool {
+	var apiErr *ApiError
+	if !errors.As(err, &apiErr) {
+		return true
+	}
+	return apiErr.Status == 0 || apiErr.Status == http.StatusTooManyRequests || apiErr.Status >= 500
 }
 
 // routerStateTree builds the Next-Router-State-Tree header for a bundle page.

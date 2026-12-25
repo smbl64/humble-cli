@@ -758,6 +758,52 @@ func TestCallSignedURLsActionUnknownStatusStaysUnresolved(t *testing.T) {
 	}
 }
 
+// TestRetryAfterDelayBoundsEveryValue pins that no Retry-After value can
+// escape the wait bounds, including absurd ones that would overflow the
+// duration conversion (1e10 seconds) and negative or garbage values.
+func TestRetryAfterDelayBoundsEveryValue(t *testing.T) {
+	cases := []struct {
+		header string
+		want   time.Duration
+	}{
+		{"10000000000", signedActionMaxWait},
+		{"900", signedActionMaxWait},
+		{"120", signedActionMaxWait},
+		{"3", 3 * time.Second},
+		{"0", 0},
+		{"-5", signedActionRetryDelay},
+		{"not-a-number", signedActionRetryDelay},
+	}
+	for _, tc := range cases {
+		resp := &http.Response{Header: http.Header{}}
+		resp.Header.Set("Retry-After", tc.header)
+		if got := retryAfterDelay(resp); got != tc.want {
+			t.Errorf("Retry-After %q: got %v, want %v", tc.header, got, tc.want)
+		}
+	}
+}
+
+// TestProductSignedURLsStaleActionPageNotRateLimited pins that a 404 on the
+// bundle page used for action-id discovery does not surface as a signing
+// failure ("rate limiting" / bundle-key advice); it stays the silent
+// no-signed-URLs answer.
+func TestProductSignedURLsStaleActionPageNotRateLimited(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/home/library/devops-bundle" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Write([]byte("<html>no inline signedUrls</html>"))
+	}))
+	defer srv.Close()
+
+	client := NewAtBaseURL("key", srv.URL)
+	entry, err := client.productSignedURLs("devops-bundle", "devops")
+	if entry != nil || err != nil {
+		t.Fatalf("entry, err = %#v, %v, want nil, nil", entry, err)
+	}
+}
+
 // TestCallSignedURLsActionZeroRetryAfterIsImmediate pins that Retry-After: 0
 // is honored as "retry now" instead of falling back to the 5s default.
 func TestCallSignedURLsActionZeroRetryAfterIsImmediate(t *testing.T) {
