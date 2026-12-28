@@ -391,7 +391,7 @@ func ShowBundleDetails(bundleKey string) error {
 }
 
 // DownloadBundle downloads files from a specific bundle
-func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumbers string, torrentsOnly, curDir bool) error {
+func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumbers string, torrentsOnly, curDir, failOnMissing bool) error {
 	sessionKey, err := config.GetConfig()
 	if err != nil {
 		return err
@@ -538,14 +538,24 @@ func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumb
 	}
 
 	if len(unavailable) > 0 {
-		return fmt.Errorf("no download link from Humble for %d file(s), which were skipped:\n  %s",
+		fmt.Printf("%d file(s) were skipped because Humble gave no download link:\n  %s\n",
 			len(unavailable), strings.Join(unavailable, "\n  "))
 	}
-	return nil
+	return missingLinksError(unavailable, failOnMissing)
+}
+
+// missingLinksError returns the error for files skipped because Humble gave no
+// download link. Skipped files are not an error unless failOnMissing is set.
+func missingLinksError(unavailable []string, failOnMissing bool) error {
+	if len(unavailable) == 0 || !failOnMissing {
+		return nil
+	}
+	return fmt.Errorf("no download link from Humble for %d file(s), which were skipped:\n  %s",
+		len(unavailable), strings.Join(unavailable, "\n  "))
 }
 
 // DownloadBundles downloads multiple bundles from a file
-func DownloadBundles(bundleListFile string, formats []string, maxSize uint64, torrentsOnly, curDir bool) error {
+func DownloadBundles(bundleListFile string, formats []string, maxSize uint64, torrentsOnly, curDir, failOnMissing bool) error {
 	data, err := os.ReadFile(bundleListFile)
 	if err != nil {
 		return fmt.Errorf("failed to read bundle list file: %w", err)
@@ -570,7 +580,7 @@ func DownloadBundles(bundleListFile string, formats []string, maxSize uint64, to
 			bundleName = parts[1]
 		}
 
-		err := downloadBundleFn(bundleKey, formats, maxSize, "", torrentsOnly, curDir)
+		err := downloadBundleFn(bundleKey, formats, maxSize, "", torrentsOnly, curDir, failOnMissing)
 		if err != nil {
 			errors = append(errors, struct {
 				name string
