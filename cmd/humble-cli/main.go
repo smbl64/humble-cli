@@ -112,6 +112,7 @@ var downloadCmd = &cobra.Command{
 		itemNumbers, _ := cmd.Flags().GetString("item-numbers")
 		torrentsOnly, _ := cmd.Flags().GetBool("torrents")
 		curDir, _ := cmd.Flags().GetBool("cur-dir")
+		failOnMissing, _ := cmd.Flags().GetBool("fail-on-missing")
 
 		// Normalize formats to lowercase
 		for i := range formats {
@@ -127,7 +128,7 @@ var downloadCmd = &cobra.Command{
 			maxSize = size
 		}
 
-		return commands.DownloadBundle(args[0], formats, maxSize, itemNumbers, torrentsOnly, curDir)
+		return commands.DownloadBundle(args[0], formats, maxSize, itemNumbers, torrentsOnly, curDir, failOnMissing)
 	},
 }
 
@@ -144,6 +145,7 @@ using the bundle name as directory name.`,
 		maxSizeStr, _ := cmd.Flags().GetString("max-size")
 		torrentsOnly, _ := cmd.Flags().GetBool("torrents")
 		curDir, _ := cmd.Flags().GetBool("cur-dir")
+		failOnMissing, _ := cmd.Flags().GetBool("fail-on-missing")
 
 		// Normalize formats to lowercase
 		for i := range formats {
@@ -159,7 +161,7 @@ using the bundle name as directory name.`,
 			maxSize = size
 		}
 
-		return commands.DownloadBundles(args[0], formats, maxSize, torrentsOnly, curDir)
+		return commands.DownloadBundles(args[0], formats, maxSize, torrentsOnly, curDir, failOnMissing)
 	},
 }
 
@@ -182,12 +184,14 @@ func init() {
 	downloadCmd.Flags().BoolP("torrents", "t", false, "Download only .torrent files for items")
 	downloadCmd.Flags().StringP("max-size", "s", "", "Filter downloaded items by maximum size (e.g., 14MB or 4GiB)")
 	downloadCmd.Flags().BoolP("cur-dir", "c", false, "Download into current directory (no bundle directory created)")
+	downloadCmd.Flags().Bool("fail-on-missing", false, "Exit with an error when Humble gives no download link for some files")
 
 	// bulk-download command flags
 	bulkDownloadCmd.Flags().StringSliceP("format", "f", []string{}, "Filter downloaded items by format (can be specified multiple times)")
 	bulkDownloadCmd.Flags().BoolP("torrents", "t", false, "Download only .torrent files for items")
 	bulkDownloadCmd.Flags().StringP("max-size", "s", "", "Filter downloaded items by maximum size (e.g., 14MB or 4GiB)")
 	bulkDownloadCmd.Flags().BoolP("cur-dir", "c", false, "Download into current directory (no bundle directory created)")
+	bulkDownloadCmd.Flags().Bool("fail-on-missing", false, "Exit with an error when Humble gives no download link for some files")
 
 	// Add all subcommands
 	rootCmd.AddCommand(

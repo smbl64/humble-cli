@@ -66,13 +66,13 @@ func writeBundleList(t *testing.T, content string) string {
 
 func TestDownloadBundlesAbortsOnAuthError(t *testing.T) {
 	var called []string
-	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _ bool) error {
+	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _, _ bool) error {
 		called = append(called, bundleKey)
 		return api.NewAuthError(nil)
 	}
 	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
 
-	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false)
+	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false, false)
 	if len(called) != 1 {
 		t.Errorf("calls = %v, want exactly 1 (abort on auth error)", called)
 	}
@@ -83,13 +83,13 @@ func TestDownloadBundlesAbortsOnAuthError(t *testing.T) {
 
 func TestDownloadBundlesContinuesOnOtherErrors(t *testing.T) {
 	var called []string
-	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _ bool) error {
+	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _, _ bool) error {
 		called = append(called, bundleKey)
 		return errors.New("boom")
 	}
 	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
 
-	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false)
+	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false, false)
 	if len(called) != 3 {
 		t.Errorf("calls = %v, want 3 (non-auth failures stay tolerated)", called)
 	}
@@ -103,13 +103,13 @@ func TestDownloadBundlesContinuesOnOtherErrors(t *testing.T) {
 // and skipped, not abort the whole bulk run like a dead session does.
 func TestDownloadBundlesContinuesOnRateLimitError(t *testing.T) {
 	var called []string
-	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _ bool) error {
+	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _, _ bool) error {
 		called = append(called, bundleKey)
 		return api.NewNetworkError(errors.New("Humble refused to sign download URLs: HTTP 429: 429 Too Many Requests (rate limiting)"))
 	}
 	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
 
-	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false)
+	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false, false)
 	if len(called) != 3 {
 		t.Errorf("calls = %v, want 3 (a rate-limited bundle must not abort the bulk run)", called)
 	}
@@ -136,10 +136,47 @@ func TestHandleHTTPErrorsRateLimitedPassesThrough(t *testing.T) {
 }
 
 func TestDownloadBundlesSuccess(t *testing.T) {
-	downloadBundleFn = func(string, []string, uint64, string, bool, bool) error { return nil }
+	downloadBundleFn = func(string, []string, uint64, string, bool, bool, bool) error { return nil }
 	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
 
-	if err := DownloadBundles(writeBundleList(t, "b1\nb2\n"), nil, 0, false, false); err != nil {
+	if err := DownloadBundles(writeBundleList(t, "b1\nb2\n"), nil, 0, false, false, false); err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestDownloadBundlesPassesFailOnMissing(t *testing.T) {
+	var gotFailOnMissing bool
+	downloadBundleFn = func(_ string, _ []string, _ uint64, _ string, _, _, failOnMissing bool) error {
+		gotFailOnMissing = failOnMissing
+		return nil
+	}
+	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
+
+	err := DownloadBundles(writeBundleList(t, "b1\n"), nil, 0, false, false, true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !gotFailOnMissing {
+		t.Error("failOnMissing = false, want true passed through to per-bundle download")
+	}
+}
+
+func TestMissingLinksError(t *testing.T) {
+	unavailable := []string{"Game: foo.zip"}
+	cases := []struct {
+		name          string
+		unavailable   []string
+		failOnMissing bool
+		wantErr       bool
+	}{
+		{"no skips", nil, false, false},
+		{"skips are allowed by default", unavailable, false, false},
+		{"skips are an error with fail-on-missing", unavailable, true, true},
+	}
+	for _, tc := range cases {
+		err := missingLinksError(tc.unavailable, tc.failOnMissing)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("%s: missingLinksError() error = %v, wantErr %v", tc.name, err, tc.wantErr)
+		}
 	}
 }
