@@ -4,6 +4,7 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,13 +54,22 @@ func HandleHTTPErrors(err error) error {
 	}
 
 	if apiErr.Type == api.NetworkError && apiErr.Err != nil {
-		// Check for HTTP status codes in error message
-		errMsg := apiErr.Err.Error()
-		if strings.Contains(errMsg, "401") || strings.Contains(errMsg, "Unauthorized") {
+		// Classify by the HTTP status that produced the error; only errors
+		// without one (transport failures, Status == 0) fall back to matching
+		// status codes in the message text.
+		switch apiErr.Status {
+		case http.StatusUnauthorized:
 			return fmt.Errorf("Unauthorized request (401). Is the session key correct?")
-		}
-		if strings.Contains(errMsg, "404") || strings.Contains(errMsg, "Not Found") {
+		case http.StatusNotFound:
 			return fmt.Errorf("Bundle not found (404). Is the bundle key correct?")
+		case 0:
+			errMsg := apiErr.Err.Error()
+			if strings.Contains(errMsg, "401") || strings.Contains(errMsg, "Unauthorized") {
+				return fmt.Errorf("Unauthorized request (401). Is the session key correct?")
+			}
+			if strings.Contains(errMsg, "404") || strings.Contains(errMsg, "Not Found") {
+				return fmt.Errorf("Bundle not found (404). Is the bundle key correct?")
+			}
 		}
 		return fmt.Errorf("failed with network error: %w", apiErr.Err)
 	}
@@ -119,6 +129,11 @@ func enrichBundles(client *api.HumbleApi, bundles []models.Bundle, needProducts,
 	indexes := make(chan int)
 	var wg sync.WaitGroup
 
+	// failures counts bundles whose summary fetch failed; the workers run
+	// concurrently, so the counter is mutex-guarded.
+	var mu sync.Mutex
+	failures := 0
+
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
@@ -126,6 +141,9 @@ func enrichBundles(client *api.HumbleApi, bundles []models.Bundle, needProducts,
 			for i := range indexes {
 				products, keys, size, err := client.Summary(bundles[i].Gamekey)
 				if err != nil {
+					mu.Lock()
+					failures++
+					mu.Unlock()
 					continue
 				}
 				bundles[i].SizeBytes = size
@@ -154,6 +172,12 @@ func enrichBundles(client *api.HumbleApi, bundles []models.Bundle, needProducts,
 	}
 	close(indexes)
 	wg.Wait()
+
+	// A failed summary means missing product names, sizes, or key states;
+	// tell the user the output may be incomplete rather than hiding it.
+	if failures > 0 {
+		fmt.Fprintf(os.Stderr, "Warning: could not load details for %d bundle(s); results may be incomplete\n", failures)
+	}
 }
 
 // Search searches for products matching keywords
@@ -474,6 +498,9 @@ func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumb
 
 	// Files Humble gives no download link for are skipped and reported at the end.
 	var unavailable []string
+	// Files whose download failed are collected the same way: one bad file
+	// does not abort the bundle.
+	var failed []string
 
 	// Download products
 	for _, product := range products {
@@ -529,9 +556,10 @@ func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumb
 				downloadPath := filepath.Join(productDir, filename)
 
 				// Download file
-				err := download.DownloadFile(downloadURL, downloadPath, filename, dlInfo.FileSize)
+				err := download.DownloadFile(downloadURL, downloadPath, filename, dlInfo.MD5)
 				if err != nil {
-					return fmt.Errorf("download failed: %w", err)
+					failed = append(failed, fmt.Sprintf("%s: %s: %v", product.HumanName, filename, err))
+					continue
 				}
 			}
 		}
@@ -541,7 +569,20 @@ func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumb
 		fmt.Printf("%d file(s) were skipped because Humble gave no download link:\n  %s\n",
 			len(unavailable), strings.Join(unavailable, "\n  "))
 	}
+	if err := failedDownloadsError(failed); err != nil {
+		return err
+	}
 	return missingLinksError(unavailable, failOnMissing)
+}
+
+// failedDownloadsError reports the files whose download failed. Unlike skipped
+// files, a failed download is always an error, whatever --fail-on-missing says.
+func failedDownloadsError(failed []string) error {
+	if len(failed) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%d file(s) failed to download:\n  %s",
+		len(failed), strings.Join(failed, "\n  "))
 }
 
 // missingLinksError returns the error for files skipped because Humble gave no
