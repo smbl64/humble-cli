@@ -119,6 +119,11 @@ func enrichBundles(client *api.HumbleApi, bundles []models.Bundle, needProducts,
 	indexes := make(chan int)
 	var wg sync.WaitGroup
 
+	// failures counts bundles whose summary fetch failed; the workers run
+	// concurrently, so the counter is mutex-guarded.
+	var mu sync.Mutex
+	failures := 0
+
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
@@ -126,6 +131,9 @@ func enrichBundles(client *api.HumbleApi, bundles []models.Bundle, needProducts,
 			for i := range indexes {
 				products, keys, size, err := client.Summary(bundles[i].Gamekey)
 				if err != nil {
+					mu.Lock()
+					failures++
+					mu.Unlock()
 					continue
 				}
 				bundles[i].SizeBytes = size
@@ -154,6 +162,12 @@ func enrichBundles(client *api.HumbleApi, bundles []models.Bundle, needProducts,
 	}
 	close(indexes)
 	wg.Wait()
+
+	// A failed summary means missing product names, sizes, or key states;
+	// tell the user the output may be incomplete rather than hiding it.
+	if failures > 0 {
+		fmt.Fprintf(os.Stderr, "Warning: could not load details for %d bundle(s); results may be incomplete\n", failures)
+	}
 }
 
 // Search searches for products matching keywords
