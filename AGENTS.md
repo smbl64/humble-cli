@@ -23,6 +23,7 @@ This document is for automated agents and contributors who will work on the humb
 │   ├── commands/            # Command implementations
 │   ├── config/              # Configuration management
 │   ├── download/            # File download with retry
+│   ├── e2e/                 # End-to-end tests: real CLI binary vs fake Humble server
 │   ├── keymatch/            # Fuzzy key matching
 │   ├── models/              # Data structures (Bundle, Product, Choice, etc.)
 │   ├── testutil/            # Test helpers: httptest servers, fixtures, temp config
@@ -105,15 +106,16 @@ make clean
 
 - Standard Go error patterns: `if err != nil`
 - Wrap errors with context: `fmt.Errorf("context: %w", err)`
-- User-facing errors mapped in `internal/commands/commands.go`:
+- User-facing errors mapped in `internal/commands/commands.go` (`HandleHTTPErrors`):
   - HTTP 401 → "Is the session key correct?"
   - HTTP 404 → "Is the bundle key correct?"
+  - Classification switches on `ApiError.Status` first; message-text matching ("401"/"404" in the error string) is only a fallback when Status is 0, so a 503 whose message mentions "404" is not misreported as a missing bundle
 
 ### Concurrency
 
 - Uses goroutines and channels (no external async framework)
 - Bundle enrichment (`enrichBundles` in `internal/commands/commands.go`): pool of 8 worker goroutines pulling bundle indexes from a channel, one page request per bundle
-- Download retry: 3 attempts with 5-second delay
+- Download retry: 3 attempts with 5-second delay, transient failures only (timeouts, network errors, HTTP 408/429/5xx); other 4xx and local filesystem errors (bad path, permissions) fail on the first attempt
 
 ### Time Handling
 
@@ -132,6 +134,7 @@ make clean
 - Test files alongside source: `*_test.go`
 - Table-driven tests for utilities
 - `internal/testutil/` provides shared helpers: `httptest` servers, JSON response writers, bundle fixtures, temp config files, and `HOME`/`USERPROFILE` overrides
+- `internal/e2e/` builds the real CLI binary with `internal/api.baseURL` rewritten via `-ldflags` and runs it against a fake Humble/CDN `httptest` server (downloads, 416 restart, resume/integrity, failed-file summary, `list` enrichment warning); no live Humble access or credentials needed
 
 ## Dependencies
 
@@ -178,6 +181,7 @@ Note: Dependabot and the old automerge workflow were removed (replaced by vulnch
 - Humble retired its v1 data API; the client reads the Next.js library pages instead (`internal/api/humble.go`)
 - Requests fetch RSC payloads (`RSC: 1`, `Accept: text/x-component`) or HTML and parse embedded JSON
 - The library page lacks product names, sizes, and key states for some bundles, so `enrichBundles` fetches one summary page per bundle (see Concurrency)
+- Enrichment failures never fail the command: `list`/`search` print a warning on stderr ("could not load details for N bundle(s)") and exit 0 with partial results
 
 ### Rate Limiting vs Dead Session
 
@@ -208,8 +212,12 @@ Note: Dependabot and the old automerge workflow were removed (replaced by vulnch
 - Downloads create directories: `bundle-name/product-name/`
 - Filenames are sanitized: invalid chars (`/\?%*:"|<>=;` and newline) replaced with a space
 - Progress bars show current/total bytes
-- Resume supported via HTTP Range headers
+- Resume supported via HTTP Range headers; if the CDN ignores the Range and answers 200, the file is written from scratch (full body once, never appended duplicates)
+- HTTP 416 with a partial file on disk: the stale file is discarded and the download restarts from byte 0 without spending the retry delay; 416 with nothing on disk is a single-attempt failure
+- Integrity checks before a file is accepted: a body shorter than the declared Content-Length is a truncated-download error, and when Humble provides an MD5 the completed file is verified against it (mismatch deletes the file and re-downloads from scratch)
+- One failed file does not stop a bundle: the remaining files still download, then the failed files are listed at the end and the command exits non-zero; in bulk-download, a failed bundle is reported and the run continues (except dead sessions, which abort)
 - Files with no signed download link from Humble are skipped; failed downloads are listed at the end.
+- `list`/`search` enrichment failures are warnings, not errors: a failed bundle-summary fetch prints `Warning: could not load details for N bundle(s)...` on stderr, the command still exits 0, and other bundles are shown (names/sizes/key states may be missing)
 
 ### CSV Output
 

@@ -118,6 +118,53 @@ func TestDownloadBundlesContinuesOnRateLimitError(t *testing.T) {
 	}
 }
 
+// TestHandleHTTPErrorsUsesStatus pins that classification trusts
+// ApiError.Status over message text: a NetworkError whose message merely
+// mentions "404" must not be reclassified as a missing bundle when the real
+// HTTP status was something else. Status 0 (no HTTP answer) keeps the legacy
+// string fallback.
+func TestHandleHTTPErrorsUsesStatus(t *testing.T) {
+	cases := []struct {
+		name     string
+		err      *api.ApiError
+		contains string
+		notWant  string
+	}{
+		{
+			name:     "status 404 wins",
+			err:      &api.ApiError{Type: api.NetworkError, Status: 404, Message: "network error", Err: errors.New("gone")},
+			contains: "Bundle not found (404)",
+		},
+		{
+			name:     "status 401 wins",
+			err:      &api.ApiError{Type: api.NetworkError, Status: 401, Message: "network error", Err: errors.New("nope")},
+			contains: "Unauthorized request (401)",
+		},
+		{
+			name:    "status 503 beats 404 in the message",
+			err:     &api.ApiError{Type: api.NetworkError, Status: 503, Message: "network error", Err: errors.New("HTTP 404")},
+			notWant: "Bundle not found",
+		},
+		{
+			name:     "status 0 falls back to message matching",
+			err:      api.NewNetworkError(errors.New("HTTP 404: 404 Not Found")),
+			contains: "Bundle not found (404)",
+		},
+	}
+	for _, tc := range cases {
+		got := HandleHTTPErrors(tc.err)
+		if got == nil {
+			t.Fatalf("%s: expected error, got nil", tc.name)
+		}
+		if tc.contains != "" && !strings.Contains(got.Error(), tc.contains) {
+			t.Errorf("%s: message = %q, want it to contain %q", tc.name, got.Error(), tc.contains)
+		}
+		if tc.notWant != "" && strings.Contains(got.Error(), tc.notWant) {
+			t.Errorf("%s: message = %q, must NOT contain %q (status wins over message)", tc.name, got.Error(), tc.notWant)
+		}
+	}
+}
+
 // TestHandleHTTPErrorsRateLimitedPassesThrough pins that the rate-limited
 // signing failure keeps its own message: the 429 wording must not be
 // remapped into the "session key" or "bundle key" advice.

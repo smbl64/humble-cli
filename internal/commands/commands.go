@@ -4,6 +4,7 @@ import (
 	"encoding/csv"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,13 +54,22 @@ func HandleHTTPErrors(err error) error {
 	}
 
 	if apiErr.Type == api.NetworkError && apiErr.Err != nil {
-		// Check for HTTP status codes in error message
-		errMsg := apiErr.Err.Error()
-		if strings.Contains(errMsg, "401") || strings.Contains(errMsg, "Unauthorized") {
+		// Classify by the HTTP status that produced the error; only errors
+		// without one (transport failures, Status == 0) fall back to matching
+		// status codes in the message text.
+		switch apiErr.Status {
+		case http.StatusUnauthorized:
 			return fmt.Errorf("Unauthorized request (401). Is the session key correct?")
-		}
-		if strings.Contains(errMsg, "404") || strings.Contains(errMsg, "Not Found") {
+		case http.StatusNotFound:
 			return fmt.Errorf("Bundle not found (404). Is the bundle key correct?")
+		case 0:
+			errMsg := apiErr.Err.Error()
+			if strings.Contains(errMsg, "401") || strings.Contains(errMsg, "Unauthorized") {
+				return fmt.Errorf("Unauthorized request (401). Is the session key correct?")
+			}
+			if strings.Contains(errMsg, "404") || strings.Contains(errMsg, "Not Found") {
+				return fmt.Errorf("Bundle not found (404). Is the bundle key correct?")
+			}
 		}
 		return fmt.Errorf("failed with network error: %w", apiErr.Err)
 	}
