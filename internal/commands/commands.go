@@ -529,7 +529,7 @@ func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumb
 				downloadPath := filepath.Join(productDir, filename)
 
 				// Download file
-				err := download.DownloadFile(downloadURL, downloadPath, filename, dlInfo.FileSize)
+				err := download.DownloadFile(downloadURL, downloadPath, filename, dlInfo.MD5)
 				if err != nil {
 					return fmt.Errorf("download failed: %w", err)
 				}
