@@ -474,6 +474,9 @@ func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumb
 
 	// Files Humble gives no download link for are skipped and reported at the end.
 	var unavailable []string
+	// Files whose download failed are collected the same way: one bad file
+	// does not abort the bundle.
+	var failed []string
 
 	// Download products
 	for _, product := range products {
@@ -531,7 +534,8 @@ func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumb
 				// Download file
 				err := download.DownloadFile(downloadURL, downloadPath, filename, dlInfo.MD5)
 				if err != nil {
-					return fmt.Errorf("download failed: %w", err)
+					failed = append(failed, fmt.Sprintf("%s: %s: %v", product.HumanName, filename, err))
+					continue
 				}
 			}
 		}
@@ -541,7 +545,20 @@ func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumb
 		fmt.Printf("%d file(s) were skipped because Humble gave no download link:\n  %s\n",
 			len(unavailable), strings.Join(unavailable, "\n  "))
 	}
+	if err := failedDownloadsError(failed); err != nil {
+		return err
+	}
 	return missingLinksError(unavailable, failOnMissing)
+}
+
+// failedDownloadsError reports the files whose download failed. Unlike skipped
+// files, a failed download is always an error, whatever --fail-on-missing says.
+func failedDownloadsError(failed []string) error {
+	if len(failed) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%d file(s) failed to download:\n  %s",
+		len(failed), strings.Join(failed, "\n  "))
 }
 
 // missingLinksError returns the error for files skipped because Humble gave no

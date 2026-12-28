@@ -161,6 +161,41 @@ func TestDownloadBundlesPassesFailOnMissing(t *testing.T) {
 	}
 }
 
+func TestFailedDownloadsError(t *testing.T) {
+	cases := []struct {
+		name    string
+		failed  []string
+		wantNil bool
+		wantMsg string
+	}{
+		{name: "no failures", failed: nil, wantNil: true},
+		{
+			name:    "one failure",
+			failed:  []string{"Game A: a.zip: HTTP 404: 404 Not Found"},
+			wantMsg: "1 file(s) failed to download",
+		},
+	}
+	for _, tc := range cases {
+		err := failedDownloadsError(tc.failed)
+		if tc.wantNil {
+			if err != nil {
+				t.Errorf("%s: failedDownloadsError() = %v, want nil", tc.name, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s: failedDownloadsError() = nil, want error containing %q", tc.name, tc.wantMsg)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.wantMsg) {
+			t.Errorf("%s: error = %q, want it to contain %q", tc.name, err.Error(), tc.wantMsg)
+		}
+		if !strings.Contains(err.Error(), tc.failed[0]) {
+			t.Errorf("%s: error = %q, want it to contain the failed entry %q", tc.name, err.Error(), tc.failed[0])
+		}
+	}
+}
+
 func TestMissingLinksError(t *testing.T) {
 	unavailable := []string{"Game: foo.zip"}
 	cases := []struct {

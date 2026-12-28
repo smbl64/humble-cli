@@ -98,6 +98,69 @@ func TestE2EMissingLinkDefaultAndFailOnMissing(t *testing.T) {
 	})
 }
 
+// TestE2EFailedFileContinuesBundle covers one file failing mid-bundle: the
+// CDN answers 404 for a.zip, and the CLI must keep going so b.zip still
+// downloads. The run exits 1 and reports the failed file on stderr.
+func TestE2EFailedFileContinuesBundle(t *testing.T) {
+	const bContent = "second game archive\n"
+
+	fh := startFakeHumble(t, fakeConfig{
+		Bundles: []fakeBundle{
+			{
+				ID:    "bundle-1",
+				Title: "Test Bundle",
+				Products: []fakeProduct{
+					{
+						ID:    "game-1",
+						Title: "Game A",
+						Files: []fakeFile{
+							{Format: "zip", RelativeName: "a.zip", Content: "unused", SignedURL: "/cdn/a.zip"},
+						},
+					},
+					{
+						ID:    "game-2",
+						Title: "Game B",
+						Files: []fakeFile{
+							{Format: "zip", RelativeName: "b.zip", Content: bContent, SignedURL: "/cdn/b.zip"},
+						},
+					},
+				},
+			},
+		},
+		// The CDN 404s a.zip and serves b.zip normally.
+		CDN: func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/cdn/a.zip" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(bContent)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(bContent))
+		},
+	})
+
+	workDir := t.TempDir()
+	res := runCLI(t, fh, workDir, "download", "bundle-1")
+
+	if res.ExitCode != 1 {
+		t.Fatalf("exit code = %d, want 1\nstdout: %s\nstderr: %s", res.ExitCode, res.Stdout, res.Stderr)
+	}
+
+	got, err := os.ReadFile(filepath.Join(workDir, "Test Bundle", "Game B", "b.zip"))
+	if err != nil {
+		t.Fatalf("second file missing (bundle aborted on first failure?): %v\nstdout: %s", err, res.Stdout)
+	}
+	if string(got) != bContent {
+		t.Errorf("b.zip content = %q, want %q", got, bContent)
+	}
+	if !strings.Contains(res.Stderr, "1 file(s) failed to download") {
+		t.Errorf("stderr = %q, want the failure summary", res.Stderr)
+	}
+	if !strings.Contains(res.Stderr, "a.zip") {
+		t.Errorf("stderr = %q, want it to name the failed file a.zip", res.Stderr)
+	}
+}
+
 // TestE2E416RestartsDownload covers a stale partial file: the CDN refuses the
 // resume range with 416, and the CLI must discard the partial and download the
 // whole file from scratch. The restart is not a retry, so it happens without
