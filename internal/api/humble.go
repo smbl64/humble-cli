@@ -18,7 +18,6 @@ import (
 
 const (
 	defaultTimeout = 30 * time.Second
-	baseURL        = "https://www.humblebundle.com"
 	libraryPath    = "/home/library"
 	userAgent      = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 	nextPushMarker = "self.__next_f.push([1,"
@@ -34,6 +33,11 @@ const (
 )
 
 var (
+	// baseURL is the site the client reads. It is a variable so the E2E
+	// tests can point the real binary at a fake server at build time
+	// (-ldflags "-X .../internal/api.baseURL=<url>").
+	baseURL = "https://www.humblebundle.com"
+
 	// Server action ids are per deployment; the id is looked up in the chunks.
 	signedURLsActionPattern = regexp.MustCompile(`createServerReference\)\("([0-9a-f]{40,64})"[^)]{0,200}"getSignedUrlsForEntitlements"`)
 	chunkPattern            = regexp.MustCompile(`/_next/static/chunks/[^"\\]+?\.js`)
