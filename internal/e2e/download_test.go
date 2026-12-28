@@ -1,9 +1,13 @@
 package e2e
 
 import (
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -92,4 +96,80 @@ func TestE2EMissingLinkDefaultAndFailOnMissing(t *testing.T) {
 			t.Errorf("stderr = %q, want it to name the missing download link", res.Stderr)
 		}
 	})
+}
+
+// TestE2E416RestartsDownload covers a stale partial file: the CDN refuses the
+// resume range with 416, and the CLI must discard the partial and download the
+// whole file from scratch. The restart is not a retry, so it happens without
+// the retry delay.
+func TestE2E416RestartsDownload(t *testing.T) {
+	const content = "HELLO" // 5 bytes
+
+	var gets atomic.Int64
+	var answered416 atomic.Bool
+	fh := startFakeHumble(t, fakeConfig{
+		Bundles: []fakeBundle{
+			{
+				ID:    "bundle-1",
+				Title: "Test Bundle",
+				Products: []fakeProduct{
+					{
+						ID:    "game-1",
+						Title: "Test Game",
+						Files: []fakeFile{
+							{Format: "zip", RelativeName: "game.zip", Content: content, SignedURL: "/cdn/game.zip"},
+						},
+					},
+				},
+			},
+		},
+		// The first ranged GET answers 416 (the partial on disk is stale);
+		// every later GET, ranged or not, gets the full body.
+		CDN: func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodHead {
+				w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			if r.Method != http.MethodGet {
+				http.NotFound(w, r)
+				return
+			}
+			gets.Add(1)
+			if r.Header.Get("Range") != "" && !answered416.Swap(true) {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", len(content)))
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(content))
+		},
+	})
+
+	// Stale partial file, as an interrupted earlier run would leave behind.
+	workDir := t.TempDir()
+	productDir := filepath.Join(workDir, "Test Bundle", "Test Game")
+	if err := os.MkdirAll(productDir, 0755); err != nil {
+		t.Fatalf("cannot create product dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(productDir, "game.zip"), []byte("HEL"), 0644); err != nil {
+		t.Fatalf("cannot prewrite partial file: %v", err)
+	}
+
+	res := runCLI(t, fh, workDir, "download", "bundle-1")
+	if res.ExitCode != 0 {
+		t.Fatalf("exit code = %d, want 0\nstdout: %s\nstderr: %s", res.ExitCode, res.Stdout, res.Stderr)
+	}
+
+	got, err := os.ReadFile(filepath.Join(productDir, "game.zip"))
+	if err != nil {
+		t.Fatalf("downloaded file missing: %v\nstdout: %s", err, res.Stdout)
+	}
+	if string(got) != content {
+		t.Errorf("file content = %q, want %q", got, content)
+	}
+	if n := gets.Load(); n < 2 {
+		t.Errorf("GET count = %d, want at least 2 (416, then the restart)", n)
+	}
 }

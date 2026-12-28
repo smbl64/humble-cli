@@ -12,10 +12,18 @@ import (
 )
 
 const (
-	retryCount              = 3
-	retryDelay              = 5 * time.Second
-	responseHeaderTimeout   = 30 * time.Second
+	retryCount            = 3
+	responseHeaderTimeout = 30 * time.Second
 )
+
+// retryDelay is the pause between download attempts. A variable, not a
+// constant, so tests can shorten it without waiting on the production delay.
+var retryDelay = 5 * time.Second
+
+// errRangeRestart signals that the server refused our resume range (HTTP 416)
+// and the stale partial file was discarded, so the download should start over
+// from byte 0. A restart is not a retry: it costs an attempt but no delay.
+var errRangeRestart = errors.New("range not satisfiable, restarting")
 
 // DownloadFile downloads a file from url to filePath with retry logic and progress bar
 func DownloadFile(url, filePath, title string, expectedSize uint64) error {
@@ -28,6 +36,13 @@ func DownloadFile(url, filePath, title string, expectedSize uint64) error {
 		}
 
 		retries--
+
+		// The partial file is gone and the next attempt starts from byte 0,
+		// so there is nothing to wait for.
+		if errors.Is(err, errRangeRestart) {
+			continue
+		}
+
 		if retries > 0 && isRetryable(err) {
 			fmt.Printf("  Will retry in %d seconds...\n", int(retryDelay.Seconds()))
 			time.Sleep(retryDelay)
@@ -50,27 +65,41 @@ func (e *httpError) Error() string {
 	return e.message
 }
 
-// isRetryable checks if an error should trigger a retry
+// retryable reports whether the status is worth another attempt: only the
+// transient server-side ones are. Every other 4xx (dead session, wrong bundle
+// key, unsatisfiable range) fails the same way twice.
+func (e *httpError) retryable() bool {
+	switch e.statusCode {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests:
+		return true
+	}
+	return e.statusCode >= 500
+}
+
+// isRetryable checks if an error should trigger a retry. Transient conditions
+// qualify: network failures (connection refused, DNS, reset peers), timeouts,
+// and transient HTTP statuses (408, 429, 5xx). Everything else - including
+// other HTTP statuses and local filesystem problems - does not.
 func isRetryable(err error) bool {
-	// Only retry on network errors and timeouts
-	// Don't retry on HTTP errors (client or server errors)
 	if err == nil {
 		return false
 	}
 
-	// Check for timeout errors
-	if os.IsTimeout(err) {
-		return true
-	}
-
-	// Don't retry HTTP errors, also through %w wrapping
+	// HTTP status errors, also through %w wrapping
 	var httpErr *httpError
 	if errors.As(err, &httpErr) {
+		return httpErr.retryable()
+	}
+
+	// Local filesystem problems (bad path, permissions, disk full) do not
+	// heal by asking again, and os.IsTimeout on such an error describes the
+	// disk, not the network.
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
 		return false
 	}
 
-	// Check if it's a network error (connection refused, DNS, etc.)
-	// by checking if it's NOT an HTTP error and NOT an OS file error
+	// Timeouts (os.IsTimeout) and network errors land here and are retryable.
 	return true
 }
 
@@ -123,13 +152,20 @@ func downloadFileAttempt(url, filePath, title string) error {
 
 	// Check status code
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
-		// HTTP 416: Range not satisfiable - file changed or partial file is corrupt
-		// Delete the partial file and start over
-		file.Close()
-		os.Remove(filePath)
+		// HTTP 416: the server will not serve the range we asked for, so the
+		// partial file is stale or corrupt. Drop it and let the caller restart
+		// from scratch; with nothing on disk there is nothing to restart, so
+		// report the plain status instead.
+		if downloaded > 0 {
+			file.Close()
+			if err := os.Remove(filePath); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("failed to remove partial %s: %w", filePath, err)
+			}
+			return errRangeRestart
+		}
 		return &httpError{
 			statusCode: resp.StatusCode,
-			message:    fmt.Sprintf("HTTP 416: partial download invalid, deleted %s to restart", filePath),
+			message:    fmt.Sprintf("HTTP 416: %s", resp.Status),
 		}
 	}
 
