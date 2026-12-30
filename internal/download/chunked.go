@@ -1,6 +1,7 @@
 package download
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -98,10 +99,11 @@ func (r *rangeSet) prefix() uint64 {
 // mode needs arbitrary offsets). A 206 with a parseable Content-Range total
 // is required; a 200 answer means Range was ignored.
 func probeRangeSupport(url string) (total int64, ok bool, err error) {
-	req, err := http.NewRequest(http.MethodGet, url, nil)
-	if err != nil {
-		return 0, false, fmt.Errorf("failed to create request: %w", err)
+	req, cancel := newMetadataRequest(http.MethodGet, url)
+	if req == nil {
+		return 0, false, fmt.Errorf("failed to create request")
 	}
+	defer cancel()
 	req.Header.Set("Range", "bytes=0-0")
 
 	resp, err := httpClient().Do(req)
@@ -126,18 +128,27 @@ func probeRangeSupport(url string) (total int64, ok bool, err error) {
 }
 
 // downloadChunked fetches a large file with multiple Range requests writing
-// into a preallocated file via WriteAt. Parallelism adapts to the shared
-// semaphore: the base token is held exclusively; extra chunk connections
-// are only taken when the budget has spare capacity, so total streams never
-// exceed the caller's --concurrency and progress is deadlock-free.
+// into a preallocated file via WriteAt. Parallelism follows the shared
+// semaphore: each in-flight chunk holds one token for its own transfer
+// (blocking acquire in the launch loop), so a chunked file borrows the
+// whole budget when other files are idle and never exceeds it when they
+// are not. Without a semaphore the fan-out is capped locally at
+// chunkFanoutWithoutBudget connections.
 func downloadChunked(url, filePath, title string, existing, expectedSize uint64, opts Options) error {
+	var total int64
+	var ok bool
+	var err error
 	if opts.Sem != nil {
+		// The probe is one short request: hold a budget token only for its
+		// duration, then hand the whole budget to the chunk launch loop.
 		opts.Sem.Acquire()
-		defer opts.Sem.Release()
+		total, ok, err = probeRangeSupport(url)
+		opts.Sem.Release()
+	} else {
+		total, ok, err = probeRangeSupport(url)
 	}
-
-	total, ok, err := probeRangeSupport(url)
 	if err != nil {
+		deleteInvalidPartial(err, filePath)
 		return err
 	}
 	if !ok {
@@ -159,7 +170,9 @@ func downloadChunked(url, filePath, title string, existing, expectedSize uint64,
 	}
 	existing = uint64(info.Size())
 	if existing >= uint64(total) {
-		fmt.Println("  Nothing to do. File already exists.")
+		if !opts.Quiet {
+			fmt.Println("  Nothing to do. File already exists.")
+		}
 		return nil
 	}
 
@@ -182,13 +195,15 @@ func downloadChunked(url, filePath, title string, existing, expectedSize uint64,
 		bar.Set64(int64(existing))
 	}
 	var barMu sync.Mutex
-	var progress atomic.Uint64
-	progress.Store(existing)
-	tick := func(n int) {
-		progress.Add(uint64(n))
+	var progress atomic.Int64
+	progress.Store(int64(existing))
+	// apply moves the shared progress by delta; retries subtract a failed
+	// attempt's bytes back so the bar never exceeds the real total.
+	apply := func(delta int64) {
+		progress.Add(delta)
 		if bar != nil {
 			barMu.Lock()
-			bar.Set64(int64(progress.Load()))
+			bar.Set64(progress.Load())
 			barMu.Unlock()
 		}
 	}
@@ -206,27 +221,34 @@ func downloadChunked(url, filePath, title string, existing, expectedSize uint64,
 		canceled.Store(true)
 	}
 
+	// Without a global budget cap the fan-out locally, but keep it bounded:
+	// a 10 GiB file must not open hundreds of connections.
+	var localSem chan struct{}
+	if opts.Sem == nil {
+		localSem = make(chan struct{}, chunkFanoutWithoutBudget)
+	}
+
 	for _, chunk := range plan {
 		if canceled.Load() {
 			break
 		}
-		if opts.Sem != nil && opts.Sem.TryAcquire() {
-			wg.Add(1)
-			go func(c chunkSpec) {
-				defer wg.Done()
+		if opts.Sem != nil {
+			opts.Sem.Acquire()
+		} else {
+			localSem <- struct{}{}
+		}
+		wg.Add(1)
+		go func(c chunkSpec) {
+			defer wg.Done()
+			if opts.Sem != nil {
 				defer opts.Sem.Release()
-				if err := fetchChunk(url, file, c, completed, opts, tick); err != nil {
-					recordErr(err)
-				}
-			}(chunk)
-			continue
-		}
-		// No spare token (or no budget at all): run inline on the base
-		// token so the file always advances even when the queue is busy.
-		if err := fetchChunk(url, file, chunk, completed, opts, tick); err != nil {
-			recordErr(err)
-			break
-		}
+			} else {
+				defer func() { <-localSem }()
+			}
+			if err := fetchChunk(url, file, c, completed, opts, apply); err != nil {
+				recordErr(err)
+			}
+		}(chunk)
 	}
 	wg.Wait()
 
@@ -236,6 +258,7 @@ func downloadChunked(url, filePath, title string, existing, expectedSize uint64,
 		if truncErr := file.Truncate(int64(completed.prefix())); truncErr != nil {
 			return fmt.Errorf("%w (and restoring the partial file failed: %v)", firstErr, truncErr)
 		}
+		deleteInvalidPartial(firstErr, filePath)
 		return firstErr
 	}
 
@@ -249,20 +272,53 @@ func downloadChunked(url, filePath, title string, existing, expectedSize uint64,
 	if bar != nil {
 		bar.Finish()
 	}
+	if !opts.Quiet {
+		fmt.Printf("  Downloaded %s\n", title)
+	}
 	return nil
 }
 
+// chunkFanoutWithoutBudget caps chunk connections for chunked downloads
+// that run without a shared Semaphore (library callers of DownloadFile).
+const chunkFanoutWithoutBudget = 8
+
+// deleteInvalidPartial removes the target file when err is a 416 (the
+// server says our byte ranges are beyond what it has: the remote file
+// shrank or the partial is untrustworthy). Mirrors the single-stream 416
+// contract: the partial is deleted so the retry restarts from scratch.
+func deleteInvalidPartial(err error, filePath string) {
+	var he *httpError
+	if errors.As(err, &he) && he.statusCode == http.StatusRequestedRangeNotSatisfiable {
+		_ = os.Remove(filePath)
+	}
+}
+
 // fetchChunk downloads one range with per-chunk retry and backoff, so a
-// single flaky connection costs only its own chunk.
-func fetchChunk(url string, file *os.File, c chunkSpec, completed *rangeSet, opts Options, tick func(int)) error {
+// single flaky connection costs only its own chunk. Progress deltas are
+// per-attempt: when an attempt fails its bytes are subtracted back before
+// the retry re-fetches, keeping the aggregate bar honest.
+func fetchChunk(url string, file *os.File, c chunkSpec, completed *rangeSet, opts Options, apply func(int64)) error {
 	want := int64(c.end-c.start) + 1
 	var lastErr error
 	for attempt := 1; attempt <= opts.MaxAttempts; attempt++ {
+		var counted int64
+		tick := func(n int) {
+			counted += int64(n)
+			apply(int64(n))
+		}
 		err := fetchChunkOnce(url, file, c, completed, opts, tick, want)
 		if err == nil {
 			return nil
 		}
+		apply(-counted)
 		lastErr = err
+		if errors.Is(err, errRangeUnsupported) {
+			break // retrying the same refusal is pointless
+		}
+		var he *httpError
+		if errors.As(err, &he) && he.statusCode == http.StatusRequestedRangeNotSatisfiable {
+			break // the range itself is invalid; outer loop deletes and restarts
+		}
 		if attempt < opts.MaxAttempts && isRetryable(err) {
 			sleepFn(backoffDelay(attempt, retryAfterOf(err)))
 			continue

@@ -146,6 +146,29 @@ func isRetryable(err error) bool {
 	return true
 }
 
+// IsDeadSession reports whether err is an HTTP 401/403 answer: the session
+// cookie is rejected and every further signed URL is pointless. The
+// download queue uses it to skip the remaining files of a bundle instead
+// of hammering a dead session (issue #232's spirit, download-path side).
+func IsDeadSession(err error) bool {
+	var he *httpError
+	if !errors.As(err, &he) {
+		return false
+	}
+	return he.statusCode == http.StatusUnauthorized || he.statusCode == http.StatusForbidden
+}
+
+// HTTPStatus reports the HTTP status code embedded in an error chain
+// (through wrapping and errors.Join), if any. Lets callers classify a
+// download failure without reaching into the unexported error type.
+func HTTPStatus(err error) (int, bool) {
+	var he *httpError
+	if errors.As(err, &he) {
+		return he.statusCode, true
+	}
+	return 0, false
+}
+
 // retryAfterOf extracts the server-requested wait from an error chain, if any.
 func retryAfterOf(err error) time.Duration {
 	var httpErr *httpError

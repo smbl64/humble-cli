@@ -34,9 +34,10 @@ type Options struct {
 	// MaxAttempts overrides DefaultMaxAttempts when > 0.
 	MaxAttempts int
 	// Sem gates the total number of in-flight HTTP body streams shared
-	// across files (nil = unlimited). Chunked downloads acquire their base
-	// token blocking and try to grab extra tokens opportunistically, so the
-	// global budget is respected without risking a deadlock.
+	// across files (nil = unlimited, with a local cap on chunk fan-out).
+	// Each single-stream transfer and each range chunk holds one token for
+	// the duration of its transfer, so total streams never exceed the
+	// budget no matter how files and chunks interleave.
 	Sem *Semaphore
 	// Quiet suppresses per-file progress bars and completion lines; the
 	// caller (the download queue) prints one aggregated line per file.

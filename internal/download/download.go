@@ -71,7 +71,9 @@ func downloadFileAttempt(url, filePath, title string, expectedSize uint64, opts 
 		return err
 	}
 	if existing >= expectedSize {
-		fmt.Println("  Nothing to do. File already exists.")
+		if !opts.Quiet {
+			fmt.Println("  Nothing to do. File already exists.")
+		}
 		return nil
 	}
 
@@ -118,7 +120,9 @@ func downloadSequential(url, filePath, title string, expectedSize uint64, opts O
 	defer file.Close()
 
 	if downloaded >= expectedSize {
-		fmt.Println("  Nothing to do. File already exists.")
+		if !opts.Quiet {
+			fmt.Println("  Nothing to do. File already exists.")
+		}
 		return nil
 	}
 
@@ -163,7 +167,9 @@ func downloadSequential(url, filePath, title string, expectedSize uint64, opts O
 		// We asked to resume but the server sent the whole file: appending
 		// it would corrupt the file with a duplicated prefix (the old code
 		// did exactly that and never noticed). Restart from byte zero.
-		fmt.Println("  Server ignored the resume request, restarting the download")
+		if !opts.Quiet {
+			fmt.Println("  Server ignored the resume request, restarting the download")
+		}
 		if err := file.Truncate(0); err != nil {
 			return fmt.Errorf("failed to reset partial file: %w", err)
 		}
@@ -200,7 +206,9 @@ func downloadSequential(url, filePath, title string, expectedSize uint64, opts O
 	if bar != nil {
 		bar.Finish()
 	}
-	fmt.Printf("  Downloaded %s\n", title)
+	if !opts.Quiet {
+		fmt.Printf("  Downloaded %s\n", title)
+	}
 	return nil
 }
 
@@ -232,12 +240,14 @@ func openFileForWrite(filePath string) (*os.File, uint64, error) {
 }
 
 // GetContentLength fetches the content length from a URL without downloading,
-// using the shared keep-alive client.
+// using the shared keep-alive client. The whole exchange (headers and the
+// bounded body drain of the GET fallback) is bounded by metadataTimeout.
 func GetContentLength(url string) (uint64, error) {
-	req, err := http.NewRequest(http.MethodHead, url, nil)
-	if err != nil {
-		return 0, fmt.Errorf("failed to create request: %w", err)
+	req, cancel := newMetadataRequest(http.MethodHead, url)
+	if req == nil {
+		return 0, fmt.Errorf("failed to create request")
 	}
+	defer cancel()
 
 	resp, err := httpClient().Do(req)
 	// Some servers don't support HEAD: they either return a network error or
@@ -248,10 +258,11 @@ func GetContentLength(url string) (uint64, error) {
 			drainAndClose(resp)
 		}
 
-		req, err := http.NewRequest(http.MethodGet, url, nil)
-		if err != nil {
-			return 0, fmt.Errorf("failed to create request: %w", err)
+		req, cancel := newMetadataRequest(http.MethodGet, url)
+		if req == nil {
+			return 0, fmt.Errorf("failed to create request")
 		}
+		defer cancel()
 
 		resp, err = httpClient().Do(req)
 		if err != nil {
