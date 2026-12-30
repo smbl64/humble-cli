@@ -11,7 +11,6 @@ import (
 
 	"github.com/smbl64/humble-cli/v2/internal/api"
 	"github.com/smbl64/humble-cli/v2/internal/config"
-	"github.com/smbl64/humble-cli/v2/internal/download"
 	"github.com/smbl64/humble-cli/v2/internal/keymatch"
 	"github.com/smbl64/humble-cli/v2/internal/models"
 	"github.com/smbl64/humble-cli/v2/internal/util"
@@ -391,7 +390,7 @@ func ShowBundleDetails(bundleKey string) error {
 }
 
 // DownloadBundle downloads files from a specific bundle
-func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumbers string, torrentsOnly, curDir, failOnMissing bool) error {
+func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumbers string, torrentsOnly, curDir, failOnMissing bool, opts DownloadOptions) error {
 	sessionKey, err := config.GetConfig()
 	if err != nil {
 		return err
@@ -475,7 +474,12 @@ func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumb
 	// Files Humble gives no download link for are skipped and reported at the end.
 	var unavailable []string
 
-	// Download products
+	// Flatten the (product x download x item) list first: all filtering,
+	// directory creation and filename extraction happen up front, then the
+	// fetches run through a bounded worker pool instead of one at a time.
+	var jobs []downloadJob
+
+	// Collect downloads from all products
 	for _, product := range products {
 		fmt.Println()
 		fmt.Println(product.HumanName)
@@ -528,13 +532,21 @@ func DownloadBundle(bundleKey string, formats []string, maxSize uint64, itemNumb
 
 				downloadPath := filepath.Join(productDir, filename)
 
-				// Download file
-				err := download.DownloadFile(downloadURL, downloadPath, filename, dlInfo.FileSize)
-				if err != nil {
-					return fmt.Errorf("download failed: %w", err)
-				}
+				jobs = append(jobs, downloadJob{
+					url:      downloadURL,
+					path:     downloadPath,
+					filename: filename,
+					product:  product.HumanName,
+					fileSize: dlInfo.FileSize,
+				})
 			}
 		}
+	}
+
+	// Download the files in parallel. One failing file no longer aborts the
+	// bundle: failures are collected and surfaced together.
+	if err := runDownloadJobs(jobs, opts); err != nil {
+		return err
 	}
 
 	if len(unavailable) > 0 {
@@ -555,7 +567,7 @@ func missingLinksError(unavailable []string, failOnMissing bool) error {
 }
 
 // DownloadBundles downloads multiple bundles from a file
-func DownloadBundles(bundleListFile string, formats []string, maxSize uint64, torrentsOnly, curDir, failOnMissing bool) error {
+func DownloadBundles(bundleListFile string, formats []string, maxSize uint64, torrentsOnly, curDir, failOnMissing bool, opts DownloadOptions) error {
 	data, err := os.ReadFile(bundleListFile)
 	if err != nil {
 		return fmt.Errorf("failed to read bundle list file: %w", err)
@@ -580,7 +592,7 @@ func DownloadBundles(bundleListFile string, formats []string, maxSize uint64, to
 			bundleName = parts[1]
 		}
 
-		err := downloadBundleFn(bundleKey, formats, maxSize, "", torrentsOnly, curDir, failOnMissing)
+		err := downloadBundleFn(bundleKey, formats, maxSize, "", torrentsOnly, curDir, failOnMissing, opts)
 		if err != nil {
 			errors = append(errors, struct {
 				name string

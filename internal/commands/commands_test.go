@@ -66,13 +66,13 @@ func writeBundleList(t *testing.T, content string) string {
 
 func TestDownloadBundlesAbortsOnAuthError(t *testing.T) {
 	var called []string
-	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _, _ bool) error {
+	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _, _ bool, _ DownloadOptions) error {
 		called = append(called, bundleKey)
 		return api.NewAuthError(nil)
 	}
 	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
 
-	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false, false)
+	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false, false, DownloadOptions{})
 	if len(called) != 1 {
 		t.Errorf("calls = %v, want exactly 1 (abort on auth error)", called)
 	}
@@ -83,13 +83,13 @@ func TestDownloadBundlesAbortsOnAuthError(t *testing.T) {
 
 func TestDownloadBundlesContinuesOnOtherErrors(t *testing.T) {
 	var called []string
-	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _, _ bool) error {
+	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _, _ bool, _ DownloadOptions) error {
 		called = append(called, bundleKey)
 		return errors.New("boom")
 	}
 	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
 
-	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false, false)
+	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false, false, DownloadOptions{})
 	if len(called) != 3 {
 		t.Errorf("calls = %v, want 3 (non-auth failures stay tolerated)", called)
 	}
@@ -103,13 +103,13 @@ func TestDownloadBundlesContinuesOnOtherErrors(t *testing.T) {
 // and skipped, not abort the whole bulk run like a dead session does.
 func TestDownloadBundlesContinuesOnRateLimitError(t *testing.T) {
 	var called []string
-	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _, _ bool) error {
+	downloadBundleFn = func(bundleKey string, _ []string, _ uint64, _ string, _, _, _ bool, _ DownloadOptions) error {
 		called = append(called, bundleKey)
 		return api.NewNetworkError(errors.New("Humble refused to sign download URLs: HTTP 429: 429 Too Many Requests (rate limiting)"))
 	}
 	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
 
-	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false, false)
+	err := DownloadBundles(writeBundleList(t, "b1\nb2\nb3\n"), nil, 0, false, false, false, DownloadOptions{})
 	if len(called) != 3 {
 		t.Errorf("calls = %v, want 3 (a rate-limited bundle must not abort the bulk run)", called)
 	}
@@ -136,23 +136,23 @@ func TestHandleHTTPErrorsRateLimitedPassesThrough(t *testing.T) {
 }
 
 func TestDownloadBundlesSuccess(t *testing.T) {
-	downloadBundleFn = func(string, []string, uint64, string, bool, bool, bool) error { return nil }
+	downloadBundleFn = func(string, []string, uint64, string, bool, bool, bool, DownloadOptions) error { return nil }
 	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
 
-	if err := DownloadBundles(writeBundleList(t, "b1\nb2\n"), nil, 0, false, false, false); err != nil {
+	if err := DownloadBundles(writeBundleList(t, "b1\nb2\n"), nil, 0, false, false, false, DownloadOptions{}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
 func TestDownloadBundlesPassesFailOnMissing(t *testing.T) {
 	var gotFailOnMissing bool
-	downloadBundleFn = func(_ string, _ []string, _ uint64, _ string, _, _, failOnMissing bool) error {
+	downloadBundleFn = func(_ string, _ []string, _ uint64, _ string, _, _, failOnMissing bool, _ DownloadOptions) error {
 		gotFailOnMissing = failOnMissing
 		return nil
 	}
 	t.Cleanup(func() { downloadBundleFn = DownloadBundle })
 
-	err := DownloadBundles(writeBundleList(t, "b1\n"), nil, 0, false, false, true)
+	err := DownloadBundles(writeBundleList(t, "b1\n"), nil, 0, false, false, true, DownloadOptions{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
