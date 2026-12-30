@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/smbl64/humble-cli/v2/internal/download"
 )
 
 // queueServer serves fixed payloads per path, sleeps inside GET to make
@@ -138,5 +140,76 @@ func TestRunDownloadJobsSequentialKeepsBudget(t *testing.T) {
 func TestRunDownloadJobsEmpty(t *testing.T) {
 	if err := runDownloadJobs(nil, DownloadOptions{Concurrency: 4}); err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+// TestRunDownloadJobsDeadSessionAborts pins the #232 spirit on the
+// download path: a 401/403 from a file URL means the session is dead, so
+// the queue must skip the remaining files instead of hammering them, and
+// the aggregated error must still classify as a dead session (error chain
+// preserved through the aggregation).
+func TestRunDownloadJobsDeadSessionAborts(t *testing.T) {
+	var okHits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/forbidden":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			atomic.AddInt32(&okHits, 1)
+			_, _ = w.Write([]byte("data"))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+
+	jobs := []downloadJob{
+		{url: srv.URL + "/forbidden", path: filepath.Join(dir, "a.bin"), filename: "a.bin", product: "P"},
+		{url: srv.URL + "/ok1", path: filepath.Join(dir, "b.bin"), filename: "b.bin", fileSize: 4},
+		{url: srv.URL + "/ok2", path: filepath.Join(dir, "c.bin"), filename: "c.bin", fileSize: 4},
+	}
+
+	err := runDownloadJobs(jobs, DownloadOptions{Concurrency: 1})
+	if err == nil {
+		t.Fatal("expected error for the 403 file")
+	}
+	if !download.IsDeadSession(err) {
+		t.Errorf("aggregated error must classify as dead session, got %v", err)
+	}
+	if h := atomic.LoadInt32(&okHits); h != 0 {
+		t.Errorf("after a 403 the queue fetched %d more files, want 0", h)
+	}
+}
+
+// TestRunDownloadJobsKeepsErrorChain pins the smaller guarantee for
+// non-auth failures: they keep aggregating and reporting per file, and the
+// joined error still unwraps to the HTTP error of the failed file.
+func TestRunDownloadJobsKeepsErrorChain(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/gone" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte("data"))
+	}))
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+
+	jobs := []downloadJob{
+		{url: srv.URL + "/gone", path: filepath.Join(dir, "a.bin"), filename: "a.bin", product: "Prod", fileSize: 4},
+		{url: srv.URL + "/ok", path: filepath.Join(dir, "b.bin"), filename: "b.bin", fileSize: 4},
+	}
+
+	err := runDownloadJobs(jobs, DownloadOptions{Concurrency: 2})
+	if err == nil {
+		t.Fatal("expected aggregated error")
+	}
+	if !strings.Contains(err.Error(), "1 file(s) failed") || !strings.Contains(err.Error(), "Prod (a.bin)") {
+		t.Errorf("aggregated report changed shape: %v", err)
+	}
+	if download.IsDeadSession(err) {
+		t.Errorf("404 must not classify as dead session: %v", err)
+	}
+	if status, ok := download.HTTPStatus(err); !ok || status != http.StatusNotFound {
+		t.Errorf("error chain lost the HTTP status: status=%d ok=%v err=%v", status, ok, err)
 	}
 }

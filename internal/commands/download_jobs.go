@@ -1,9 +1,10 @@
 package commands
 
 import (
+	"errors"
 	"fmt"
-	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/smbl64/humble-cli/v2/internal/download"
 )
@@ -45,7 +46,10 @@ func (o DownloadOptions) toDownloadOptions() download.Options {
 //
 // Semantics change from the old abort-on-first-error loop: one dead file no
 // longer burns the whole bundle run. Failures are collected and reported
-// together at the end (mirroring DownloadBundles' per-bundle collection).
+// together at the end (mirroring DownloadBundles' per-bundle collection),
+// but each failure keeps its error chain (errors.Join) so callers can still
+// classify it with errors.As. A 401/403 answer means the session is dead:
+// remaining files are skipped instead of hammered.
 // With Concurrency == 1 the sequential UX is preserved: per-file progress
 // bars, immediate completion lines.
 func runDownloadJobs(jobs []downloadJob, opts DownloadOptions) error {
@@ -56,8 +60,12 @@ func runDownloadJobs(jobs []downloadJob, opts DownloadOptions) error {
 	if concurrency <= 0 {
 		concurrency = defaultConcurrency
 	}
-	if concurrency > len(jobs) {
-		concurrency = len(jobs)
+	// The stream budget is exactly --concurrency regardless of job count:
+	// a single large file must be able to spread its range chunks over the
+	// whole budget. Only the worker count adapts to the queue length.
+	workers := concurrency
+	if workers > len(jobs) {
+		workers = len(jobs)
 	}
 
 	dlOpts := opts.toDownloadOptions()
@@ -66,11 +74,11 @@ func runDownloadJobs(jobs []downloadJob, opts DownloadOptions) error {
 	// queue prints one status line per file as it finishes instead.
 	dlOpts.Quiet = concurrency > 1
 
-	workers := concurrency
 	queue := make(chan downloadJob)
 
 	var mu sync.Mutex
-	var failed []string
+	var failed []error
+	var deadSession atomic.Bool
 
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
@@ -78,11 +86,18 @@ func runDownloadJobs(jobs []downloadJob, opts DownloadOptions) error {
 		go func() {
 			defer wg.Done()
 			for job := range queue {
+				if deadSession.Load() {
+					continue // session is gone; drain the queue without fetching
+				}
 				err := download.DownloadFileWithOptions(job.url, job.path, job.filename, job.fileSize, dlOpts)
 				if err != nil {
+					wrapped := fmt.Errorf("%s (%s): %w", job.product, job.filename, err)
 					mu.Lock()
-					failed = append(failed, fmt.Sprintf("%s (%s): %v", job.product, job.filename, err))
+					failed = append(failed, wrapped)
 					mu.Unlock()
+					if download.IsDeadSession(err) {
+						deadSession.Store(true)
+					}
 					if dlOpts.Quiet {
 						fmt.Printf("  Failed '%s': %v\n", job.filename, err)
 					}
@@ -102,8 +117,7 @@ func runDownloadJobs(jobs []downloadJob, opts DownloadOptions) error {
 	wg.Wait()
 
 	if len(failed) > 0 {
-		return fmt.Errorf("%d file(s) failed to download:\n  %s",
-			len(failed), strings.Join(failed, "\n  "))
+		return fmt.Errorf("%d file(s) failed to download: %w", len(failed), errors.Join(failed...))
 	}
 	return nil
 }

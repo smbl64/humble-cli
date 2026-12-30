@@ -115,6 +115,9 @@ var downloadCmd = &cobra.Command{
 		failOnMissing, _ := cmd.Flags().GetBool("fail-on-missing")
 		concurrency, _ := cmd.Flags().GetInt("concurrency")
 		chunked, _ := cmd.Flags().GetBool("chunked")
+		if concurrency < 1 {
+			return fmt.Errorf("--concurrency must be at least 1, got %d", concurrency)
+		}
 
 		// Normalize formats to lowercase
 		for i := range formats {
@@ -151,6 +154,9 @@ using the bundle name as directory name.`,
 		failOnMissing, _ := cmd.Flags().GetBool("fail-on-missing")
 		concurrency, _ := cmd.Flags().GetInt("concurrency")
 		chunked, _ := cmd.Flags().GetBool("chunked")
+		if concurrency < 1 {
+			return fmt.Errorf("--concurrency must be at least 1, got %d", concurrency)
+		}
 
 		// Normalize formats to lowercase
 		for i := range formats {
