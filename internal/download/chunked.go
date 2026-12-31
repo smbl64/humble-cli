@@ -258,6 +258,10 @@ func downloadChunked(url, filePath, title string, existing, expectedSize uint64,
 		if truncErr := file.Truncate(int64(completed.prefix())); truncErr != nil {
 			return fmt.Errorf("%w (and restoring the partial file failed: %v)", firstErr, truncErr)
 		}
+		// Close before a 416 removal: Windows refuses to delete a file that
+		// still has open handles (POSIX does not, which is why this only
+		// bit CI). The deferred Close is a harmless double-close after.
+		file.Close()
 		deleteInvalidPartial(firstErr, filePath)
 		return firstErr
 	}

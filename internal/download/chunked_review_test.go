@@ -199,16 +199,24 @@ func TestQuietSuppressesAllCompletionLines(t *testing.T) {
 	rs := newRangeServer(t, data)
 	opts := chunkOpts(1 << 20)
 
+	// Capture via temp file, not an os.Pipe: parallel progress bars can
+	// outrun a pipe's small buffer (Windows ~4 KiB) when nobody drains it
+	// concurrently, which deadlocks the test.
 	capture := func(run func()) string {
 		old := os.Stdout
-		r, w, _ := os.Pipe()
-		os.Stdout = w
+		f, err := os.CreateTemp(t.TempDir(), "stdout")
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout = f
 		run()
-		w.Close()
 		os.Stdout = old
-		var buf bytes.Buffer
-		_, _ = buf.ReadFrom(r)
-		return buf.String()
+		f.Close()
+		b, rerr := os.ReadFile(f.Name())
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		return string(b)
 	}
 
 	q := capture(func() {
