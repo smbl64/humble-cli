@@ -1,6 +1,7 @@
 package download
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net"
@@ -73,6 +74,23 @@ func TestDrainWatchdogUnblocksStalledBody(t *testing.T) {
 			return
 		}
 		defer c.Close()
+		// Consume the request before answering: writing first races with
+		// the client's writeLoop and net/http rejects the response as
+		// unsolicited on an idle channel (seen on macOS CI).
+		buf := make([]byte, 0, 512)
+		probe := make([]byte, 1)
+		for len(buf) < 8192 {
+			n, rerr := c.Read(probe)
+			if n > 0 {
+				buf = append(buf, probe[0])
+				if bytes.HasSuffix(buf, []byte("\r\n\r\n")) {
+					break
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
 		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\nhead")
 		// then stall: no more bytes, never close
 		time.Sleep(5 * time.Second)
