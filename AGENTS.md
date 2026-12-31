@@ -113,7 +113,8 @@ make clean
 
 - Uses goroutines and channels (no external async framework)
 - Bundle enrichment (`enrichBundles` in `internal/commands/commands.go`): pool of 8 worker goroutines pulling bundle indexes from a channel, one page request per bundle
-- Download retry: 3 attempts with 5-second delay
+- Download queue (`runDownloadJobs` in `internal/commands/download_jobs.go`): worker pool sized by `--concurrency` (default 4); a `download.Semaphore` caps total in-flight HTTP streams across files and range chunks
+- Download retry: up to 3 attempts with exponential backoff (2s base, 30s cap, jitter), honoring `Retry-After`; retryable = network/timeout, stalled streams, truncated transfers, HTTP 408/425/429/5xx, 416 (partial deleted, restarted in-run); other HTTP statuses stay fatal (issue #232 contract). A 401/403 download answer marks the session dead and skips the remaining files
 
 ### Time Handling
 
@@ -207,8 +208,12 @@ Note: Dependabot and the old automerge workflow were removed (replaced by vulnch
 
 - Downloads create directories: `bundle-name/product-name/`
 - Filenames are sanitized: invalid chars (`/\?%*:"|<>=;` and newline) replaced with a space
-- Progress bars show current/total bytes
-- Resume supported via HTTP Range headers
+- Progress bars only render in sequential mode (`--concurrency 1`); parallel mode prints one status line per file
+- Files >= 100 MB download via parallel HTTP Range chunks into a preallocated file (`--chunked`, default on); falls back to single stream when the server ignores arbitrary Range offsets
+- Resume: chunked mode skips the already-downloaded prefix; failed chunk jobs truncate the file back to the verified contiguous prefix; a 416 deletes the partial and restarts
+- A no-progress watchdog aborts attempts whose body stalls for 60 s, then retries/resumes; final byte count is verified against the server-declared size (truncated transfers are retried, not reported as success)
+- One failing file no longer aborts the bundle (continue-on-error, aggregated report at the end); a 401/403 answer skips the remaining files
+- New flags on `download` and `bulk-download`: `--concurrency` (default 4), `--chunked` (default true)
 - Files with no signed download link from Humble are skipped; failed downloads are listed at the end.
 
 ### CSV Output

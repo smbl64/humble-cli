@@ -113,6 +113,11 @@ var downloadCmd = &cobra.Command{
 		torrentsOnly, _ := cmd.Flags().GetBool("torrents")
 		curDir, _ := cmd.Flags().GetBool("cur-dir")
 		failOnMissing, _ := cmd.Flags().GetBool("fail-on-missing")
+		concurrency, _ := cmd.Flags().GetInt("concurrency")
+		chunked, _ := cmd.Flags().GetBool("chunked")
+		if concurrency < 1 {
+			return fmt.Errorf("--concurrency must be at least 1, got %d", concurrency)
+		}
 
 		// Normalize formats to lowercase
 		for i := range formats {
@@ -128,7 +133,8 @@ var downloadCmd = &cobra.Command{
 			maxSize = size
 		}
 
-		return commands.DownloadBundle(args[0], formats, maxSize, itemNumbers, torrentsOnly, curDir, failOnMissing)
+		opts := commands.DownloadOptions{Concurrency: concurrency, Chunked: chunked}
+		return commands.DownloadBundle(args[0], formats, maxSize, itemNumbers, torrentsOnly, curDir, failOnMissing, opts)
 	},
 }
 
@@ -146,6 +152,11 @@ using the bundle name as directory name.`,
 		torrentsOnly, _ := cmd.Flags().GetBool("torrents")
 		curDir, _ := cmd.Flags().GetBool("cur-dir")
 		failOnMissing, _ := cmd.Flags().GetBool("fail-on-missing")
+		concurrency, _ := cmd.Flags().GetInt("concurrency")
+		chunked, _ := cmd.Flags().GetBool("chunked")
+		if concurrency < 1 {
+			return fmt.Errorf("--concurrency must be at least 1, got %d", concurrency)
+		}
 
 		// Normalize formats to lowercase
 		for i := range formats {
@@ -161,7 +172,8 @@ using the bundle name as directory name.`,
 			maxSize = size
 		}
 
-		return commands.DownloadBundles(args[0], formats, maxSize, torrentsOnly, curDir, failOnMissing)
+		opts := commands.DownloadOptions{Concurrency: concurrency, Chunked: chunked}
+		return commands.DownloadBundles(args[0], formats, maxSize, torrentsOnly, curDir, failOnMissing, opts)
 	},
 }
 
@@ -185,6 +197,8 @@ func init() {
 	downloadCmd.Flags().StringP("max-size", "s", "", "Filter downloaded items by maximum size (e.g., 14MB or 4GiB)")
 	downloadCmd.Flags().BoolP("cur-dir", "c", false, "Download into current directory (no bundle directory created)")
 	downloadCmd.Flags().Bool("fail-on-missing", false, "Exit with an error when Humble gives no download link for some files")
+	downloadCmd.Flags().Int("concurrency", 4, "Number of parallel download streams (files, and range chunks for large files)")
+	downloadCmd.Flags().Bool("chunked", true, "Download large files (>=100MB) with multiple range requests over several connections")
 
 	// bulk-download command flags
 	bulkDownloadCmd.Flags().StringSliceP("format", "f", []string{}, "Filter downloaded items by format (can be specified multiple times)")
@@ -192,6 +206,8 @@ func init() {
 	bulkDownloadCmd.Flags().StringP("max-size", "s", "", "Filter downloaded items by maximum size (e.g., 14MB or 4GiB)")
 	bulkDownloadCmd.Flags().BoolP("cur-dir", "c", false, "Download into current directory (no bundle directory created)")
 	bulkDownloadCmd.Flags().Bool("fail-on-missing", false, "Exit with an error when Humble gives no download link for some files")
+	bulkDownloadCmd.Flags().Int("concurrency", 4, "Number of parallel download streams (files, and range chunks for large files)")
+	bulkDownloadCmd.Flags().Bool("chunked", true, "Download large files (>=100MB) with multiple range requests over several connections")
 
 	// Add all subcommands
 	rootCmd.AddCommand(

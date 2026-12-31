@@ -129,7 +129,19 @@ humble-cli download <BUNDLE-KEY> -i 1,3,5-10
 
 # Download torrents only
 humble-cli download <BUNDLE-KEY> -t
+
+# Use 8 parallel streams instead of the default 4
+humble-cli download <BUNDLE-KEY> --concurrency 8
+
+# Single stream per file (disable multi-connection chunking of large files)
+humble-cli download <BUNDLE-KEY> --concurrency 1 --chunked=false
 ```
+
+Downloads run in parallel (4 streams by default) and one broken file no
+longer aborts the bundle: failures are listed at the end. Files of at least
+100 MB are fetched with several range requests at once when the CDN honors
+Range headers. Interrupted downloads resume; rate limits (HTTP 429) and
+transient server errors (5xx) back off and retry automatically.
 
 ### Bulk download
 ```sh
